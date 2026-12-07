@@ -14,6 +14,7 @@ fn options(compression: Compression, block_records: u32) -> Options {
         block_records,
         check_spans: true,
         delta: true,
+        require_sort: None,
     }
 }
 
@@ -109,9 +110,9 @@ fn metadata_and_sequence_table_are_kept() {
 #[test]
 fn the_writer_refuses_contradictions() {
     let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
-    w.describe_query("chr1", Alphabet::Nucleotide, Some(100)).unwrap();
+    w.describe_query("chr1", Alphabet::Nucleotide, Some(10_000)).unwrap();
     assert!(matches!(
-        w.describe_query("chr1", Alphabet::Nucleotide, Some(101)),
+        w.describe_query("chr1", Alphabet::Nucleotide, Some(10_001)),
         Err(Error::SequenceNotAccepted(_))
     ));
     w.write_records(&many(1)).unwrap();
@@ -433,7 +434,8 @@ fn fragments_are_checked_and_lengths_say_where_they_came_from() {
     w.describe_query("b", Alphabet::Nucleotide, Some(10)).unwrap();
     assert!(refused(w.add_query_fragments("b", Alphabet::Nucleotide, &[(8, b"ACGT")])));
     w.add_query_fragments("b", Alphabet::Nucleotide, &[(7, b"ACGT")]).unwrap();
-    assert!(refused(w.add_query_fragments("b", Alphabet::Nucleotide, &[(1, b"AC")])));
+    // A later call adds to the stretches already given.
+    w.add_query_fragments("b", Alphabet::Nucleotide, &[(1, b"AC")]).unwrap();
     // A length counted from letters is not marked as stated, even if stated too.
     w.describe_query("c", Alphabet::Nucleotide, Some(4)).unwrap();
     w.add_query_sequence("c", Alphabet::Nucleotide, b"ACGT", false).unwrap();
@@ -720,4 +722,116 @@ fn the_one_record_file_of_the_spec() {
         1e 00 00 00 00 00 00 00 42 50 41 46 01";
     assert_eq!(hex.join(" "), spec.split_whitespace().collect::<Vec<_>>().join(" "));
     assert_eq!(file.len(), 100);
+}
+
+#[test]
+fn a_digest_counted_from_a_stream_is_recorded_without_letters() {
+    use bpaf_format::SequenceMd5;
+    let letters = b"acgtACGTNNacgt";
+    let mut h = SequenceMd5::new();
+    h.update(&letters[..5]);
+    h.update(&letters[5..]);
+    assert_eq!(h.length(), 14);
+    let md5 = h.finish();
+    assert_eq!(md5, sequence_md5(letters));
+
+    // After the records and the stretches.
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    w.describe_query("q", Alphabet::Nucleotide, None).unwrap();
+    w.write_record(&plain("q", "t", 1, 1)).unwrap();
+    w.add_query_fragment("q", Alphabet::Nucleotide, 1, b"acgtACGTNN").unwrap();
+    w.add_query_digest("q", Alphabet::Nucleotide, 14, md5).unwrap();
+    let r = Reader::from_vec(w.finish().unwrap()).unwrap();
+    let q = r.query_info("q").unwrap();
+    assert_eq!((q.length, q.md5, q.length_stated, q.partial), (Some(14), Some(md5), false, true));
+    assert_eq!(r.query_index("q"), Some(0));
+
+    // Before them; a stated length that agrees becomes a counted one.
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    w.describe_query("q", Alphabet::Nucleotide, Some(14)).unwrap();
+    w.add_query_digest("q", Alphabet::Nucleotide, 14, md5).unwrap();
+    assert!(w.add_query_fragment("q", Alphabet::Nucleotide, 10, b"ACGTAC").is_err());
+    assert!(w.write_record(&plain("q", "t", 6, 1)).is_err(), "ends at 15");
+    w.write_record(&plain("q", "t", 5, 1)).unwrap();
+    let r = Reader::from_vec(w.finish().unwrap()).unwrap();
+    assert!(!r.query_info("q").unwrap().length_stated);
+
+    // A length shorter than what is already on the sequence, or a second digest.
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    w.describe_query("q", Alphabet::Nucleotide, None).unwrap();
+    w.write_record(&plain("q", "t", 1, 1)).unwrap();
+    assert!(w.add_query_digest("q", Alphabet::Nucleotide, 9, md5).is_err());
+    w.add_query_fragment("q", Alphabet::Nucleotide, 20, b"ACGT").unwrap();
+    assert!(w.add_query_digest("q", Alphabet::Nucleotide, 22, md5).is_err());
+    w.add_query_digest("q", Alphabet::Nucleotide, 23, md5).unwrap();
+    assert!(w.add_query_digest("q", Alphabet::Nucleotide, 23, [0; 16]).is_err());
+}
+
+#[test]
+fn a_required_sort_order_refuses_the_first_record_out_of_order() {
+    let o = Options { require_sort: Some(SortOrder::Query), ..Options::default() };
+    let mut w = Writer::new(Vec::new(), o).unwrap();
+    w.write_record(&plain("a", "t", 50, 1)).unwrap();
+    w.write_record(&plain("a", "t", 50, 1)).unwrap();
+    let e = w.write_record(&plain("a", "t", 49, 1)).unwrap_err().to_string();
+    assert!(e.contains("a:49 follows a:50"), "{e}");
+    w.write_record(&plain("b", "t", 1, 1)).unwrap();
+    assert!(w.write_record(&plain("a", "t", 60, 1)).is_err());
+    let r = Reader::from_vec(w.finish().unwrap()).unwrap();
+    assert_eq!((r.records().count(), r.sort_order()), (3, SortOrder::Query));
+}
+
+#[test]
+fn a_target_is_circular_for_all_of_its_records_or_none() {
+    let mut circ = plain("q", "unit", 1, 2);
+    circ.target_circular = true;
+    // Declared before any record.
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    w.add_target_sequence("unit", Alphabet::Nucleotide, b"ACG", true).unwrap();
+    w.set_target_circular("unit").unwrap();
+    assert!(w.write_record(&plain("q", "unit", 1, 1)).is_err());
+    w.write_record(&circ).unwrap();
+    let mut late = circ.clone();
+    (late.target_start, late.target_end) = (4, 13);
+    assert!(w.write_record(&late).is_err(), "t_start past the unit");
+    let r = Reader::from_vec(w.finish().unwrap()).unwrap();
+    assert!(r.target_info("unit").unwrap().circular);
+    // Learned from the first record; a later one may not disagree.
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    w.write_record(&plain("q", "lin", 1, 1)).unwrap();
+    let mut bad = plain("q", "lin", 1, 1);
+    bad.target_circular = true;
+    assert!(w.write_record(&bad).is_err());
+    assert!(w.set_target_circular("lin").is_err());
+    // A linear target's records stay inside its length.
+    w.describe_target("short", Alphabet::Nucleotide, Some(9)).unwrap();
+    assert!(w.write_record(&plain("q", "short", 1, 1)).is_err());
+    assert!(w.describe_target("lin", Alphabet::Unknown, Some(9)).is_err());
+}
+
+#[test]
+fn stretches_may_come_one_at_a_time_and_overlap() {
+    //            1234567890123456789012
+    let genome = b"ACGTTGCAAGGCTTAACCGGTT";
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    let mut add = |start: u64, end: u64| {
+        w.add_query_fragment("g", Alphabet::Nucleotide, start, &genome[start as usize - 1..end as usize])
+    };
+    add(3, 6).unwrap();
+    add(5, 9).unwrap(); // overlaps
+    add(10, 11).unwrap(); // touches
+    add(18, 20).unwrap();
+    add(15, 16).unwrap(); // out of order
+    add(1, 4).unwrap(); // extends the first to the left
+    add(16, 18).unwrap(); // joins two
+    add(4, 5).unwrap(); // inside
+    assert!(w.add_query_fragment("g", Alphabet::Nucleotide, 9, b"TG").is_err(), "letters differ");
+    assert!(w.add_query_fragment("g", Alphabet::Nucleotide, 30, b"AC-G").is_err());
+    w.add_query_fragment("g", Alphabet::Nucleotide, 11, b"g").unwrap(); // case aside
+    let r = Reader::from_vec(w.finish().unwrap()).unwrap();
+    let seqs = r.query_sequences().unwrap();
+    assert_eq!(seqs.stretches("g").unwrap(), [(1, 11), (15, 20)]);
+    assert_eq!(seqs.get("g", 1, 11, Strand::Plus).unwrap(), "ACGTTGCAAGG");
+    assert_eq!(seqs.get("g", 15, 20, Strand::Plus).unwrap(), "AACCGG");
+    assert!(seqs.get("g", 11, 15, Strand::Plus).is_err());
 }

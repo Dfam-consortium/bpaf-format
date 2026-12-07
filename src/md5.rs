@@ -87,15 +87,48 @@ impl Md5 {
 
 /// MD5 of a sequence's letters in upper case, as SAM's `M5` tag defines it.
 pub fn sequence_md5(letters: &[u8]) -> [u8; 16] {
-    let mut h = Md5::new();
-    let mut upper = [0u8; 4096];
-    for chunk in letters.chunks(4096) {
-        let u = &mut upper[..chunk.len()];
-        u.copy_from_slice(chunk);
-        u.make_ascii_uppercase();
-        h.update(u);
-    }
+    let mut h = SequenceMd5::new();
+    h.update(letters);
     h.finish()
+}
+
+/// MD5 of a sequence's letters fed in pieces: the same result as
+/// [`sequence_md5`] over the pieces end to end.
+pub struct SequenceMd5 {
+    md5: Md5,
+    length: u64,
+}
+
+impl SequenceMd5 {
+    pub fn new() -> Self {
+        SequenceMd5 { md5: Md5::new(), length: 0 }
+    }
+
+    pub fn update(&mut self, letters: &[u8]) {
+        let mut upper = [0u8; 4096];
+        for chunk in letters.chunks(4096) {
+            let u = &mut upper[..chunk.len()];
+            u.copy_from_slice(chunk);
+            u.make_ascii_uppercase();
+            self.md5.update(u);
+        }
+        self.length += letters.len() as u64;
+    }
+
+    /// The number of letters fed so far.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub fn finish(self) -> [u8; 16] {
+        self.md5.finish()
+    }
+}
+
+impl Default for SequenceMd5 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Lower-case hexadecimal form of a digest.

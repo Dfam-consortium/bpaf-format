@@ -699,6 +699,14 @@ Free text for people and tools: the program that wrote the file, its
 parameters, the name of the source file. Keys are unique. Nothing in the
 metadata changes how the file is decoded.
 
+Any key may be used. So that tools agree, a writer **should** use these names
+for these two things:
+
+| Key | Value |
+|---|---|
+| `program` | Name and version of the program that wrote the file. |
+| `command` | The program's command line. Optional: it can hold full paths and user names. |
+
 ### 8.7 Sections
 
 ```
@@ -913,6 +921,7 @@ verifies version 1 files.
 | 2026-12 | First draft, written from the `v1-blocks` implementation. |
 | 2026-12-07 | Review fixes: §15.1 CRC; unknown `flags` bits are always an error; letters lie after the last block; invalid alphabet pairs; dependencies between `kind` bits; circular targets with `ORIENT_C` and with sort order; wording of §4.2 and §7.3; Appendix A. `kind` is a varint; tail sections (§8.7). |
 | 2026-12-07 | Second review: §15.2 corrected to 100 bytes (`kind` 0x89 is two bytes); Appendix A.4 reworded and the `call` and `unit_source` tags defined; §7.1.3 states the rule for converters with no exception for generated sequences. |
+| 2026-12-07 | §8.6 suggests the metadata keys `program` and `command`. |
 
 ---
 

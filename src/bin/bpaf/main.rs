@@ -288,7 +288,7 @@ fn convert(args: &[String]) -> AnyResult<bool> {
         BufWriter::with_capacity(1 << 22, std::fs::File::create(output)?),
         options,
     )?;
-    w.set_meta("writer", concat!("bpaf convert ", env!("CARGO_PKG_VERSION")));
+    w.set_meta(v1::meta_key::PROGRAM, concat!("bpaf convert ", env!("CARGO_PKG_VERSION")));
     w.set_meta("source_format", format);
     if let Some(name) = std::path::Path::new(input).file_name() {
         w.set_meta("source_file", &name.to_string_lossy());

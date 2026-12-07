@@ -155,6 +155,24 @@ mod kind {
     pub const KNOWN: u64 = 0xff;
 }
 
+/// Names fixed by the tandem repeat convention (spec appendix A).
+pub mod tandem {
+    /// Integer tag shared by the parts of one split repeat.
+    pub const TAG_CALL: &str = "call";
+    /// Text tag on records whose unit is not a consensus.
+    pub const TAG_UNIT_SOURCE: &str = "unit_source";
+    /// `unit_source` value: the unit is one copy of the repeat.
+    pub const UNIT_SOURCE_COPY: &str = "copy";
+}
+
+/// Metadata keys suggested by the spec (§8.6).
+pub mod meta_key {
+    /// Name and version of the program that wrote the file.
+    pub const PROGRAM: &str = "program";
+    /// The program's command line.
+    pub const COMMAND: &str = "command";
+}
+
 /// How the writer stores each block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
@@ -301,6 +319,9 @@ pub struct Options {
     pub check_spans: bool,
     /// Let the writer store leading fields as differences where that is smaller.
     pub delta: bool,
+    /// Refuse the first record that is out of this order. With `None` the
+    /// writer accepts any order and records whichever order it finds.
+    pub require_sort: Option<SortOrder>,
 }
 
 impl Default for Options {
@@ -314,14 +335,61 @@ impl Default for Options {
             block_records: DEFAULT_BLOCK_RECORDS,
             check_spans: true,
             delta: true,
+            require_sort: None,
         }
     }
 }
 
 struct Entry {
     info: SeqInfo,
+    /// The whole sequence, encoded.
     letters: Option<Vec<u8>>,
+    /// Stretches of the sequence: 0-based start and letters, in order, with
+    /// none overlapping or touching. Encoded when the file is finished.
+    fragments: Vec<(u64, Vec<u8>)>,
     used: bool,
+    /// The largest record end and the largest record start on this sequence.
+    max_end: u64,
+    max_start: u64,
+}
+
+impl Entry {
+    /// Check a length against what is already known to lie on the sequence.
+    fn fits(&self, length: u64) -> Result<()> {
+        let refuse = |what: &str, at: u64| {
+            Err(Error::SequenceNotAccepted(format!(
+                "{}: {what} {at}, past the sequence's length of {length}",
+                self.info.name
+            )))
+        };
+        if let Some((at, l)) = self.fragments.last() {
+            if at + l.len() as u64 > length {
+                return refuse("a stored stretch ends at", at + l.len() as u64);
+            }
+        }
+        if self.info.circular {
+            if self.max_start > length {
+                return refuse("a record starts at", self.max_start);
+            }
+        } else if self.max_end > length {
+            return refuse("a record ends at", self.max_end);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `letters` can be stored for a sequence of this alphabet.
+fn check_letters(name: &str, alphabet: Alphabet, letters: &[u8]) -> Result<()> {
+    let ok = |b: &u8| match alphabet {
+        Alphabet::Nucleotide => b"ACGTBDHKMNRSVWXY".contains(&b.to_ascii_uppercase()),
+        _ => b.is_ascii_alphabetic() || *b == b'*',
+    };
+    match letters.iter().find(|b| !ok(b)) {
+        Some(b) => Err(Error::InvalidSequence(format!(
+            "{name}: byte {b:#04x} cannot be stored as a letter"
+        ))),
+        None => Ok(()),
+    }
 }
 
 #[derive(Default)]
@@ -343,7 +411,10 @@ impl Side {
                 ..SeqInfo::default()
             },
             letters: None,
+            fragments: Vec::new(),
             used: false,
+            max_end: 0,
+            max_start: 0,
         });
         i
     }
@@ -522,6 +593,7 @@ impl<W: Write> Writer<W> {
                 )));
             }
             if e.info.length.is_none() {
+                e.fits(n)?;
                 e.info.length = Some(n);
                 e.info.length_stated = true;
             }
@@ -589,23 +661,100 @@ impl<W: Write> Writer<W> {
             e.info.has_letters = true;
             e.info.partial = false;
             e.letters = stored;
+            e.fragments.clear();
         }
         Ok(())
+    }
+
+    /// Record the length and MD5 of a query sequence that the caller counted
+    /// from its letters without keeping them (see [`SequenceMd5`]).
+    ///
+    /// The effect is that of [`Writer::add_query_sequence`] without storing
+    /// the letters: the length is counted, not stated. It may be called
+    /// before or after the sequence's records and stretches. The alphabet
+    /// must be known before the first record that uses the sequence.
+    pub fn add_query_digest(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        length: u64,
+        md5: [u8; 16],
+    ) -> Result<()> {
+        self.add_digest(0, name, alphabet, length, md5)
+    }
+
+    /// As [`Writer::add_query_digest`], for a target sequence.
+    pub fn add_target_digest(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        length: u64,
+        md5: [u8; 16],
+    ) -> Result<()> {
+        self.add_digest(1, name, alphabet, length, md5)
+    }
+
+    fn add_digest(
+        &mut self,
+        which: usize,
+        name: &str,
+        alphabet: Alphabet,
+        length: u64,
+        md5: [u8; 16],
+    ) -> Result<()> {
+        if alphabet == Alphabet::Unknown {
+            return Err(Error::SequenceNotAccepted(format!(
+                "{name}: a digest needs an alphabet"
+            )));
+        }
+        let i = self.sides[which].intern(name);
+        if self.sides[which].entries[i].info.md5.is_some_and(|old| old != md5) {
+            return Err(Error::SequenceNotAccepted(format!(
+                "{name} was given two different MD5 values"
+            )));
+        }
+        self.describe(which, name, alphabet, Some(length))?;
+        let e = &mut self.sides[which].entries[i];
+        e.info.md5 = Some(md5);
+        e.info.length_stated = false;
+        Ok(())
+    }
+
+    /// Mark a target as circular (spec §5.6) before any record uses it.
+    /// Records on it must then have `target_circular` set. A circular target
+    /// needs its length by the time the file is finished.
+    pub fn set_target_circular(&mut self, name: &str) -> Result<()> {
+        let i = self.sides[1].intern(name);
+        let e = &mut self.sides[1].entries[i];
+        if e.used && !e.info.circular {
+            return Err(Error::SequenceNotAccepted(format!(
+                "{name} was marked circular after a record had used it as linear"
+            )));
+        }
+        e.info.circular = true;
+        Ok(())
+    }
+
+    /// The sink, for a program that must reach it between calls. Bytes
+    /// written to it directly would corrupt the file.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.sink
     }
 
     /// Store stretches of a query sequence whose whole is not available, such
     /// as the letters shown in alignment rows.
     ///
     /// Each fragment is a 1-based start and the letters from there on the
-    /// forward strand. Fragments must be in order and must not overlap. No
-    /// length or MD5 is recorded.
+    /// forward strand. See [`Writer::add_query_fragment`].
     pub fn add_query_fragments(
         &mut self,
         name: &str,
         alphabet: Alphabet,
         fragments: &[(u64, &[u8])],
     ) -> Result<()> {
-        self.add_fragments(0, name, alphabet, fragments)
+        fragments
+            .iter()
+            .try_for_each(|&(start, l)| self.add_fragment(0, name, alphabet, start, l))
     }
 
     /// As [`Writer::add_query_fragments`], for a target sequence.
@@ -615,15 +764,46 @@ impl<W: Write> Writer<W> {
         alphabet: Alphabet,
         fragments: &[(u64, &[u8])],
     ) -> Result<()> {
-        self.add_fragments(1, name, alphabet, fragments)
+        fragments
+            .iter()
+            .try_for_each(|&(start, l)| self.add_fragment(1, name, alphabet, start, l))
     }
 
-    fn add_fragments(
+    /// Store one stretch of a query sequence: the letters from `start`
+    /// (1-based) on the forward strand.
+    ///
+    /// It may be called any number of times for a sequence, in any order.
+    /// Stretches that overlap or touch are merged; where they overlap, their
+    /// letters must agree (letter case aside, the earlier call's is kept).
+    /// No length or MD5 is recorded. Refused for a sequence stored whole.
+    pub fn add_query_fragment(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        start: u64,
+        letters: &[u8],
+    ) -> Result<()> {
+        self.add_fragment(0, name, alphabet, start, letters)
+    }
+
+    /// As [`Writer::add_query_fragment`], for a target sequence.
+    pub fn add_target_fragment(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        start: u64,
+        letters: &[u8],
+    ) -> Result<()> {
+        self.add_fragment(1, name, alphabet, start, letters)
+    }
+
+    fn add_fragment(
         &mut self,
         which: usize,
         name: &str,
         alphabet: Alphabet,
-        fragments: &[(u64, &[u8])],
+        start: u64,
+        letters: &[u8],
     ) -> Result<()> {
         let refuse = |m: String| Err(Error::SequenceNotAccepted(format!("{name}: {m}")));
         if alphabet == Alphabet::Unknown {
@@ -631,58 +811,67 @@ impl<W: Write> Writer<W> {
         }
         self.describe(which, name, alphabet, None)?;
         let i = self.sides[which].intern(name);
-        if self.sides[which].entries[i].letters.is_some() {
+        let e = &mut self.sides[which].entries[i];
+        if e.letters.is_some() {
             return refuse("letters are already stored".into());
         }
-        // Touching fragments become one interval.
-        let mut intervals: Vec<(u64, u64)> = Vec::new();
-        let mut all = Vec::new();
-        let mut end = 0u64; // 0-based end of the previous fragment
-        for &(start, letters) in fragments {
-            if letters.is_empty() {
-                continue;
-            }
-            if start == 0 || start - 1 < end {
-                return refuse(format!("fragment at {start} is out of order or overlaps"));
-            }
-            match intervals.last_mut() {
-                Some(last) if start - 1 == end && !all.is_empty() => last.1 += letters.len() as u64,
-                _ => intervals.push((start - 1, letters.len() as u64)),
-            }
-            end = start - 1 + letters.len() as u64;
-            all.extend_from_slice(letters);
-        }
-        if intervals.is_empty() {
+        if letters.is_empty() {
             return Ok(());
         }
-        if self.sides[which].entries[i].info.length.is_some_and(|n| end > n) {
-            return refuse(format!("a fragment ends at {end}, past the sequence's length"));
+        if start == 0 {
+            return refuse("a stretch starts at position 0".into());
         }
-        let mut blob = Vec::new();
-        put_uleb(intervals.len() as u64, &mut blob);
-        let mut prev_end = 0;
-        for &(at, n) in &intervals {
-            put_uleb(at - prev_end, &mut blob);
-            put_uleb(n, &mut blob);
-            prev_end = at + n;
+        check_letters(name, alphabet, letters)?;
+        let at = start - 1;
+        let end = at + letters.len() as u64;
+        if e.info.length.is_some_and(|n| end > n) {
+            return refuse(format!("a stretch ends at {end}, past the sequence's length"));
         }
-        if alphabet == Alphabet::Nucleotide {
-            blob.extend(encode_sequence(&all).map_err(|e| match e {
-                Error::InvalidSequence(m) => Error::InvalidSequence(format!("{name}: {m}")),
-                other => other,
-            })?);
-        } else {
-            if let Some(b) = all.iter().find(|b| !b.is_ascii_alphabetic() && **b != b'*') {
-                return Err(Error::InvalidSequence(format!(
-                    "{name}: byte {b:#04x} is not a residue letter"
-                )));
+        let frags = &mut e.fragments;
+        // The stored stretches this one overlaps or touches: [lo, hi).
+        let lo = frags.partition_point(|(a, l)| a + (l.len() as u64) < at);
+        let hi = lo + frags[lo..].partition_point(|(a, _)| *a <= end);
+        // Where they overlap, the letters must agree.
+        for (a, l) in &frags[lo..hi] {
+            let (from, to) = (at.max(*a), end.min(a + l.len() as u64));
+            if from < to {
+                let old = &l[(from - a) as usize..(to - a) as usize];
+                let new = &letters[(from - at) as usize..(to - at) as usize];
+                if let Some(k) = (0..old.len()).find(|&k| !old[k].eq_ignore_ascii_case(&new[k])) {
+                    return refuse(format!(
+                        "position {} is given as {} and as {}",
+                        from + k as u64 + 1,
+                        old[k] as char,
+                        new[k] as char
+                    ));
+                }
             }
-            blob.extend_from_slice(&all);
         }
-        let e = &mut self.sides[which].entries[i];
+        if lo == hi {
+            frags.insert(lo, (at, letters.to_vec()));
+        } else {
+            // Merge into the first of them, which is extended in place when
+            // stretches arrive in order.
+            let rest: Vec<(u64, Vec<u8>)> = frags.drain(lo + 1..hi).collect();
+            let (a, l) = &mut frags[lo];
+            if at < *a {
+                let mut joined = letters[..(*a - at) as usize].to_vec();
+                joined.append(l);
+                (*a, *l) = (at, joined);
+            }
+            let mut pieces: Vec<(u64, &[u8])> = rest.iter().map(|(a, l)| (*a, l.as_slice())).collect();
+            pieces.push((at, letters));
+            pieces.sort_by_key(|p| p.0);
+            for (pa, pl) in pieces {
+                let have = *a + l.len() as u64;
+                let pend = pa + pl.len() as u64;
+                if pend > have {
+                    l.extend_from_slice(&pl[(have - pa) as usize..]);
+                }
+            }
+        }
         e.info.has_letters = true;
         e.info.partial = true;
-        e.letters = Some(blob);
         Ok(())
     }
 
@@ -697,6 +886,55 @@ impl<W: Write> Writer<W> {
         let q_alphabet = self.sides[0].entries[qi].info.alphabet;
         let t_alphabet = self.sides[1].entries[ti].info.alphabet;
         check_pair(q_alphabet, t_alphabet, r.orient_c)?;
+        {
+            let (q, t) = (&self.sides[0].entries[qi], &self.sides[1].entries[ti]);
+            if r.target_circular != t.info.circular && (t.used || t.info.circular) {
+                return Err(Error::InvalidRecord(format!(
+                    "target {} is {} but a record on it at {}:{} says otherwise",
+                    r.target_id,
+                    if t.info.circular { "circular" } else { "not circular" },
+                    r.query_id,
+                    r.query_start
+                )));
+            }
+            let past = |what: &str, id: &str, at: u64, n: u64| {
+                Err(Error::InvalidRecord(format!(
+                    "record {what} {at} on {id}, past its length of {n}"
+                )))
+            };
+            if let Some(n) = q.info.length.filter(|&n| r.query_end > n) {
+                return past("ends at", &r.query_id, r.query_end, n);
+            }
+            match t.info.length {
+                Some(n) if r.target_circular && r.target_start > n => {
+                    return past("starts at", &r.target_id, r.target_start, n)
+                }
+                Some(n) if !r.target_circular && r.target_end > n => {
+                    return past("ends at", &r.target_id, r.target_end, n)
+                }
+                _ => {}
+            }
+            let first = self.lead.is_empty() && self.blocks.is_empty();
+            let key = match self.options.require_sort {
+                Some(SortOrder::Query) => Some((0, qi as u64, r.query_start)),
+                Some(SortOrder::Target) => Some((1, ti as u64, r.target_start)),
+                _ => None,
+            };
+            if let Some((side, idx, start)) = key.filter(|_| !first) {
+                let t = &self.tracks[side];
+                if (idx, start) < (t.idx, t.start) {
+                    let name = |i: u64| &self.sides[side].entries[i as usize].info.name;
+                    return Err(Error::InvalidRecord(format!(
+                        "records are not sorted by {}: {}:{} follows {}:{}",
+                        if side == 0 { "query" } else { "target" },
+                        name(idx),
+                        start,
+                        name(t.idx),
+                        t.start
+                    )));
+                }
+            }
+        }
         if self.options.check_spans {
             let (qu, tu) = pair_kind(q_alphabet, t_alphabet).units();
             let (q_need, t_need) = cigar.ungapped_span_lengths();
@@ -715,9 +953,14 @@ impl<W: Write> Writer<W> {
                 )));
             }
         }
-        self.sides[0].entries[qi].used = true;
+        let q = &mut self.sides[0].entries[qi];
+        q.used = true;
+        q.max_end = q.max_end.max(r.query_end);
+        q.max_start = q.max_start.max(r.query_start);
         let t = &mut self.sides[1].entries[ti];
         t.used = true;
+        t.max_end = t.max_end.max(r.target_end);
+        t.max_start = t.max_start.max(r.target_start);
         if r.target_circular {
             t.info.circular = true;
         }
@@ -941,7 +1184,31 @@ impl<W: Write> Writer<W> {
         // a span can be fetched without unpacking anything else.
         let mut placed: [Vec<Option<(u64, u64)>>; 2] = [Vec::new(), Vec::new()];
         for which in 0..2 {
-            let entries = std::mem::take(&mut self.sides[which].entries);
+            let mut entries = std::mem::take(&mut self.sides[which].entries);
+            for e in entries.iter_mut().filter(|e| !e.fragments.is_empty()) {
+                let mut blob = Vec::new();
+                put_uleb(e.fragments.len() as u64, &mut blob);
+                let mut prev_end = 0;
+                let mut all = Vec::new();
+                for (at, l) in &e.fragments {
+                    put_uleb(at - prev_end, &mut blob);
+                    put_uleb(l.len() as u64, &mut blob);
+                    prev_end = at + l.len() as u64;
+                    all.extend_from_slice(l);
+                }
+                if e.info.alphabet == Alphabet::Nucleotide {
+                    blob.extend(encode_sequence(&all).map_err(|err| match err {
+                        Error::InvalidSequence(m) => {
+                            Error::InvalidSequence(format!("{}: {m}", e.info.name))
+                        }
+                        other => other,
+                    })?);
+                } else {
+                    blob.extend_from_slice(&all);
+                }
+                e.letters = Some(blob);
+                e.fragments = Vec::new();
+            }
             for e in &entries {
                 placed[which].push(match &e.letters {
                     Some(l) => {
@@ -1494,6 +1761,17 @@ impl Reader {
 
     pub fn targets(&self) -> impl ExactSizeIterator<Item = &SeqInfo> {
         self.sides[1].iter().map(|s| &s.info)
+    }
+
+    /// The index of a query sequence in the query table, which is the order
+    /// a file sorted by query follows.
+    pub fn query_index(&self, name: &str) -> Option<usize> {
+        self.names[0].get(name).copied()
+    }
+
+    /// As [`Reader::query_index`], for a target sequence.
+    pub fn target_index(&self, name: &str) -> Option<usize> {
+        self.names[1].get(name).copied()
     }
 
     pub fn query_info(&self, name: &str) -> Option<&SeqInfo> {

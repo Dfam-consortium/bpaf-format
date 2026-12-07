@@ -44,7 +44,7 @@ mod writer;
 
 pub use cigar::{Cigar, Pair, Reference};
 pub use error::{Error, Result};
-pub use md5::{hex, sequence_md5};
+pub use md5::{hex, sequence_md5, SequenceMd5};
 pub use reader::{Reader, Records, Tables};
 pub use record::{flags, Record, SequenceSource, Strand, TagValue, UNKNOWN_SCORING_SYSTEM};
 pub use seq::{complement, encode_sequence, EmbeddedSequences, SeqEntry};
