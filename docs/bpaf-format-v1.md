@@ -71,7 +71,7 @@ file := header , block* , letters* , tail , footer
 | header | §3 | Magic, version. 7 bytes. |
 | blocks | §4 | The records, a few thousand per block, each block optionally compressed. |
 | letters | §7 | Stored sequence letters, one run of bytes per stored sequence. |
-| tail | §8 | Scoring-system names, the two sequence tables, the block index, the tag dictionary, the origin fields and metadata. |
+| tail | §8 | Scoring-system names, the two sequence tables, the block index, the tag dictionary, the origin fields, metadata and sections. |
 | footer | §9 | Offset of the tail, magic. 13 bytes. |
 
 A reader starts from the footer, reads the tail, and from the tail's block
@@ -155,7 +155,11 @@ Bit set: the field is `zigzag(value − base)`, where `base` is
 
 For the first record of a block every `base` is 0. Fields are decoded in body
 order, so the record's own `qidx` is known before its `q_start`, and its
-`tidx` before its `t_start`. Arithmetic is modulo 2⁶⁴.
+`tidx` before its `t_start`.
+
+The difference is computed modulo 2⁶⁴ and the resulting 64 bits are read as a
+signed two's-complement number, which is then ZigZag-mapped. A reader
+recovers the field as `base + unzigzag(z)` modulo 2⁶⁴.
 
 Differences are signed, so they are valid for records in any order. They save
 space when neighbouring records lie on the same sequence at nearby positions.
@@ -203,8 +207,8 @@ protein count residues.
 | 6 | `0x40` | `HAS_TAGS` | Tags are present (§5.4). |
 | 7 and up | | | Must be 0. |
 
-A reader **must not** decode a record with a flag bit it does not implement.
-It reports an error for the record or skips it by `reclen`.
+A record with any other bit set is an error (§12). A reader **must** report
+it and **must not** decode the record or pass over it silently.
 
 ### 5.3 Optional fields
 
@@ -255,6 +259,12 @@ or unknown. The two alphabets of a record decide how its gap list is counted.
 | protein | protein | one residue | (must be clear) |
 | nucleotide | protein | one nucleotide; a residue counts 3 | the query |
 | protein | nucleotide | one nucleotide; a residue counts 3 | the target |
+| protein | unknown | (invalid) | |
+| unknown | protein | (invalid) | |
+
+A record that pairs a protein with a sequence of unknown alphabet **must
+not** be written, and neither may a record between two proteins with
+`ORIENT_C` set. A reader **must** refuse both.
 
 With `ORIENT_C` set, the complemented sequence's span is still given by its
 start and length on the forward strand. Its letters are taken from that span
@@ -276,12 +286,24 @@ column(x) = ((x − 1) mod L) + 1
 ```
 
 The gap list is applied as for any other record. A circular target **must**
-have its length recorded. For a target not marked circular, `t_start + t_len − 1`
-**must not** exceed its length.
+have `HAS_LENGTH`, whether or not its letters are stored. For a target not
+marked circular, `t_start + t_len − 1` **must not** exceed its length.
+
+With `ORIENT_C` set, the letters at positions `t_start .. t_start + t_len − 1`
+are taken forward around the circle as above, and that string is then
+reverse-complemented. `t_start` stays the first position on the forward
+strand.
+
+In a file sorted by target (§8.3), the end of a record on a circular target
+is still `t_start + t_len − 1` for `reach` and for region lookup, even where
+that exceeds `L`. A lookup therefore selects by `t_start` and the unwrapped
+span, not by the letters of the circle a record passes over. To find every
+record that touches given positions of a circular target, a reader takes all
+records on that target.
 
 Tandem repeats are stored this way: the repeat unit is the target, stored
 once, and each record's target span runs around it as many times as the copy
-does.
+does. Appendix A gives the convention in full.
 
 ---
 
@@ -331,8 +353,8 @@ no genetic code; the standard code is assumed (§14).
 ## 7. Stored letters
 
 The letters of a sequence may be stored in the file. Each stored sequence
-occupies one run of bytes between the last block and the tail, located by its
-table entry (§8.2). Letters are those of the forward strand.
+occupies one run of bytes between the end of the last block and the tail,
+located by its table entry (§8.2). Letters are those of the forward strand.
 
 The letters area has no checksum and a stored sequence has no digest. A digest
 (§8.2) ties a name to a sequence held elsewhere; a sequence held in the file
@@ -418,8 +440,11 @@ nibble in the last byte is written as 0. `A`, `C`, `G` and `T` are encodable
 here, but writers **should** put them in 2-bit runs except inside a short
 IUPAC stretch where splitting runs would cost more.
 
-A letter not in this table (for example `U`, `-`, `*`) cannot be stored, and a
-writer **must** reject the sequence rather than substitute a different letter.
+A letter not in this table (for example `U`, `-`, `*`) cannot be stored. A
+program that converts sequences from another source **must not** replace,
+drop or otherwise reinterpret such a letter, because the stored sequence would
+then no longer correspond to the same sequence held elsewhere. It rejects the
+sequence instead.
 
 #### 7.1.4 Decoding an entry
 
@@ -482,9 +507,11 @@ sequence, such as those that appear in alignments.
 partial := uleb(n) , ( uleb(gap) , uleb(len) ){n} , whole
 ```
 
-Stretch *i* starts `gap` letters after the end of stretch *i* − 1 (after
-position 0 for the first) and is `len` letters long, `len ≥ 1`. Stretches are
-therefore in order and do not overlap. `whole` is a §7.1 or §7.2 entry holding
+The first stretch starts at coordinate `gap + 1`, so `gap = 0` puts it at the
+first letter of the sequence. Each later stretch starts `gap` letters after
+the last letter of the one before: if that stretch ends at coordinate `e`,
+the next starts at `e + gap + 1`. Each is `len` letters long, `len ≥ 1`.
+Stretches are therefore in order and do not overlap. `whole` is a §7.1 or §7.2 entry holding
 the letters of all stretches end to end; its length **must** equal the sum of
 the `len` values.
 
@@ -499,7 +526,7 @@ recorded length.
 
 ```
 tail := codec:u8 , uleb(raw_len) , uleb(stored_len) , bytes[stored_len] , crc32
-raw  := names , seqtable , seqtable , index , tagdict , origin , meta
+raw  := names , seqtable , seqtable , index , tagdict , origin , meta , sections
 ```
 
 The tail is stored like a block (§4, §4.1) without `delta` and `n_records`.
@@ -520,7 +547,7 @@ name `unknown.scoring_system`.
 
 ```
 seqtable := uleb(count) , entry{count}
-entry    := string(name) , kind:u8 , [uleb(length)] , [md5:16 bytes] ,
+entry    := string(name) , uleb(kind) , [uleb(length)] , [md5:16 bytes] ,
             [uleb(letters_offset) , uleb(byte_len)]
 ```
 
@@ -536,6 +563,10 @@ two entries are separate sequences as far as the file is concerned.
 | 5 | `0x20` | `HAS_LETTERS` | `letters_offset` and `byte_len` are present (§7). |
 | 6 | `0x40` | `PARTIAL` | With `HAS_LETTERS`: the stored letters are stretches (§7.3). |
 | 7 | `0x80` | `LENGTH_STATED` | With `HAS_LENGTH`: see below. |
+| 8 and up | | | Must be 0. A reader **must** refuse an entry with any of them set. |
+
+`kind` is a varint, so an entry with `LENGTH_STATED` takes two bytes for it
+(`0x89` is written `89 01`).
 
 **`md5`** is the MD5 of the sequence's letters in upper case, with no line
 breaks or other characters (the `M5` value of SAM). It lets a reader confirm
@@ -552,7 +583,16 @@ one sequence. A writer **must not** record a stated length when its source
 gives more than one value for the sequence.
 
 `letters_offset` and `letters_offset + byte_len` **must** lie between the end
-of the header and the start of the tail.
+of the last block (the end of the header in a file with no blocks) and the
+start of the tail. A reader **must** refuse an entry that does not.
+
+Some bits depend on others. The following **must not** be written, and a
+reader **must** refuse a file that has any of them:
+
+- `LENGTH_STATED` without `HAS_LENGTH`
+- `PARTIAL` without `HAS_LETTERS`
+- `CIRCULAR` without `HAS_LENGTH` (§5.6)
+- `CIRCULAR` on an entry of the query table
 
 ### 8.3 Block index and sort order
 
@@ -563,7 +603,8 @@ index := sort:u8 , uleb(count) ,
 ```
 
 One entry per block, in file order. `offset` is where the block begins and
-`n_records` repeats the block's own count.
+`n_records` repeats the block's own count. Offsets **must** increase from
+entry to entry.
 
 | `sort` | Meaning |
 |---|---|
@@ -658,6 +699,23 @@ Free text for people and tools: the program that wrote the file, its
 parameters, the name of the source file. Keys are unique. Nothing in the
 metadata changes how the file is decoded.
 
+### 8.7 Sections
+
+```
+sections := uleb(count) , ( uleb(id) , uleb(len) , bytes[len] ){count}
+```
+
+Room for later additions to the tail. Each section has a number assigned by
+this specification and `len` bytes of content. Version 1 assigns no numbers,
+and a version 1 writer writes `count = 0`.
+
+A reader **must** skip a section whose `id` it does not know, using `len`. A
+section therefore cannot change the meaning of anything else in the file: a
+file read without it must still be read correctly. A change that cannot meet
+this needs a new `version` (§12). An `id` appears at most once. The tail's raw
+bytes end with the last section; a reader **must** refuse a tail with bytes
+after it.
+
 ---
 
 ## 9. Footer (13 bytes)
@@ -718,13 +776,16 @@ that is read once from the front.
 
 ## 12. Versions and unknown values
 
-There is no extension mechanism in version 1. Every value a version 1 reader
-does not know is an error: `version`, a non-zero `reserved` byte, a `codec`, a
-`delta` bit, a `flags` bit, alphabet 3, a `sort` value, a tag `type`, an
-`origin` bit. A reader reports the error and does not guess.
+Every value a version 1 reader does not know is an error: `version`, a
+non-zero `reserved` byte, a `codec`, a `delta` bit, a `flags` bit, a `kind`
+bit, alphabet 3, a `sort` value, a tag `type`, an `origin` bit. A reader
+reports the error and does not guess. A change that adds any such value needs
+a new `version`.
 
-A change that adds any such value needs a new `version`, unless §14 settles on
-a rule that lets some of them be skipped.
+Three things can be added without one, because a reader that does not know
+them still reads the file correctly: a tag (§5.4), a metadata key (§8.6) and a
+tail section (§8.7). `flags` and `kind` are varints, so a later version has
+bits to assign.
 
 ---
 
@@ -744,7 +805,7 @@ a rule that lets some of them be skipped.
 | Tags | none | named, typed values per record |
 | Sort order, region lookup | none | recorded and usable when the file is sorted |
 | Origin of sequence information | not recorded | §8.5 |
-| Extension bits in the header | yes | none; the byte is reserved |
+| Extension bits in the header | yes | none; the byte is reserved. Later additions go in tail sections (§8.7) |
 
 The gap list (§6) and the nucleotide letter encoding (§7.1) are unchanged.
 
@@ -754,28 +815,26 @@ The gap list (§6) and the nucleotide letter encoding (§7.1) are unchanged.
 
 These are not settled and may change the layout before release.
 
-1. **Room to grow.** The sequence `kind` byte has no free bit, and §12 allows
-   no additions without a new version.
-2. **Protein letters** are one byte per residue and are not compressed.
-3. **`divergence`** has no defined scale.
-4. **Genetic code** for nucleotide/protein records is not recorded.
-5. **Stretches on a circular target** (§5.6 with §7.3) are not defined.
-6. **Is Zstandard required of every reader?** The reference crate can be built
+1. **Protein letters** are one byte per residue and are not compressed.
+2. **`divergence`** has no defined scale.
+3. **Genetic code** for nucleotide/protein records is not recorded.
+4. **Stretches on a circular target** (§5.6 with §7.3) are not defined.
+5. **Is Zstandard required of every reader?** The reference crate can be built
    without it and then reads only codec 0.
-7. **The letters area has no checksum.** One CRC-32 per fixed-size chunk would
+6. **The letters area has no checksum.** One CRC-32 per fixed-size chunk would
    cover it at negligible cost.
-8. **Limits** on names (length, allowed characters) are not stated.
+7. **Limits** on names (length, allowed characters) are not stated.
 
 ---
 
 ## 15. Worked examples
 
-### 15.1 An empty file (35 bytes)
+### 15.1 An empty file (36 bytes)
 
 ```
 42 50 41 46 01        magic
 01 00                 version 1, reserved
-00 08 08              tail: codec 0, raw_len 8, stored_len 8
+00 09 09              tail: codec 0, raw_len 9, stored_len 9
 00                      scoring-system names: 0
 00                      queries: 0
 00                      targets: 0
@@ -783,12 +842,13 @@ These are not settled and may change the layout before release.
 00                      tag dictionary: 0
 00                      origin: nothing recorded
 00                      metadata: 0
-53 88 c3 07           crc32 of the 11 tail bytes above
+00                      sections: 0
+20 d3 8d fc           crc32 of the 12 tail bytes above
 07 00 00 00 00 00 00 00   tail_start = 7
 42 50 41 46 01        magic
 ```
 
-### 15.2 One record (98 bytes)
+### 15.2 One record (100 bytes)
 
 Query `chr1` positions 101–112 against target `AluY` positions 1–10, forward
 strand, score 42, scoring system `m1`. Five columns align, two query bases
@@ -813,11 +873,11 @@ and MD5 are recorded.
 01 05 03 05               gap list: 1 pair, match0 5, indel −2, match_after 5
 a7 cc a5 6d             crc32 of the 19 block bytes above
                       tail at offset 30
-00 30 30                codec 0, raw_len 48, stored_len 48
+00 32 32                codec 0, raw_len 50, stored_len 50
 01 02 6d 31             1 scoring system: "m1"
 01                      1 query
 04 63 68 72 31            "chr1"
-89                        kind: nucleotide | HAS_LENGTH | LENGTH_STATED
+89 01                     kind: nucleotide | HAS_LENGTH | LENGTH_STATED (0x89 as a varint)
 e8 07                     length 1000
 01                      1 target
 04 41 6c 75 59            "AluY"
@@ -830,7 +890,8 @@ e8 07                     length 1000
 00                      tag dictionary: 0
 00                      origin: nothing recorded
 00                      metadata: 0
-0a 57 e9 f4             crc32 of the 51 tail bytes above
+00                      sections: 0
+7a a5 bd fa             crc32 of the 53 tail bytes above
 1e 00 00 00 00 00 00 00   tail_start = 30
 42 50 41 46 01        magic
 ```
@@ -850,3 +911,113 @@ verifies version 1 files.
 | Date | Change |
 |---|---|
 | 2026-12 | First draft, written from the `v1-blocks` implementation. |
+| 2026-12-07 | Review fixes: §15.1 CRC; unknown `flags` bits are always an error; letters lie after the last block; invalid alphabet pairs; dependencies between `kind` bits; circular targets with `ORIENT_C` and with sort order; wording of §4.2 and §7.3; Appendix A. `kind` is a varint; tail sections (§8.7). |
+| 2026-12-07 | Second review: §15.2 corrected to 100 bytes (`kind` 0x89 is two bytes); Appendix A.4 reworded and the `call` and `unit_source` tags defined; §7.1.3 states the rule for converters with no exception for generated sequences. |
+
+---
+
+## Appendix A. Tandem repeats
+
+This appendix is part of the specification. It says how a tandem repeat is
+stored so that files from different tandem repeat finders read alike. It adds
+no field: everything here uses §5.6.
+
+### A.1 What a record holds
+
+One record per repeat, or per part of a repeat where the unit changes. `P` is
+the period, the length of the unit.
+
+| Field | Value |
+|---|---|
+| query | The genomic sequence. `q_start` and `q_len` give the repeat, or the part. Every base of the span is in the alignment. |
+| target | The unit, one period long, with `CIRCULAR` and `HAS_LENGTH` (`length = P`). Its letters **should** be stored (§7.1); they are small and each distinct unit is stored once. |
+| `t_start` | The unit column the alignment starts in, `1 ≤ t_start ≤ P`: the phase. |
+| `t_len` | The number of unit columns the alignment passes through, counting a column again on each pass. Usually much larger than `P`. |
+| gap list | As §6. Nothing marks a pass around the unit. |
+
+Two derived values:
+
+```
+copies = t_len / P                      (as TRF reports it)
+column(x) = ((x − 1) mod P) + 1         (§5.6)
+```
+
+Identical units **should** share one target entry. A unit is not rotated to
+make the phase 1: the stored unit is the one the program reports.
+
+### A.2 Rules for writers
+
+- `t_start` **must** be in `1..P` (§5.6), so an alignment has one encoding.
+- The alignment **should not** begin or end with a gap in the query (a unit
+  column with no base); move `t_start` or shorten `t_len` instead. Leading or
+  trailing query bases with no column are allowed, since the query span is
+  fixed.
+- A single gap in the query **should not** be `P` columns or longer. A reader
+  **must** accept one.
+- A gap may cross the end of the unit; nothing special is written.
+- A file **should** be sorted by query (§8.3).
+
+### A.3 Strand
+
+`ORIENT_C` has its §5.6 meaning: the target span is read forward around the
+unit and then reverse-complemented. A program that reports the unit on the
+forward strand of the query leaves it clear.
+
+### A.4 Split repeats and tags
+
+Where the unit changes within a repeat, each part is its own record with its
+own unit. Parts do not overlap on the query. They need not be adjacent, and
+in a sorted file they need not be consecutive. The `call` tag links them.
+
+A tandem repeat finder uses these tag names (§5.4) with these meanings:
+
+| Name | Type | Written on | Value |
+|---|---|---|---|
+| `call` | integer | Each part of a split repeat. Absent on a repeat that is not split. | A number shared by every part of one repeat and unique within the file. A reader groups records by it. |
+| `unit_source` | text | Records whose unit is not a consensus. Absent means the unit is a consensus. | `copy`: the unit is one copy of the repeat, taken from the query. |
+
+A program may write other tags of its own.
+
+### A.5 Worked example
+
+Unit `(ACG)n` = `ACG` (`P = 3`), query `chr1:101-110` = `CGACGTACAC`:
+
+```
+query  : C G A C G T A C - A C
+target : C G A C G - A C G A C
+column : 2 3 1 2 3   1 2 3 1 2
+x      : 2 3 4 5 6   7 8 9 10 11
+```
+
+`q_start = 101`, `q_len = 10`, `t_start = 2`, `t_len = 10`, copies = 3.33.
+The record, with all leading fields plain and no optional fields:
+
+```
+0e                      reclen 14
+00 65                     qidx 0, q_start 101
+00 02                     tidx 0, t_start 2
+0a 0a                     q_len 10, t_len 10
+00                        midx 0
+00                        flags
+02 05 01 02 02 02         gap list: 2 pairs, match0 5, (−1, 2), (+1, 2)
+```
+
+The unit's table entry and its 17 stored bytes, in a file whose only block is
+this record, stored uncompressed:
+
+```
+06 28 41 43 47 29 6e    "(ACG)n"
+2d                      kind: nucleotide | CIRCULAR | HAS_LENGTH | HAS_LETTERS
+03                      length 3
+1f 11                   letters_offset 31, byte_len 17
+
+01 00 00 00             runCount 1
+03 00 00 00             runEnds 3
+03 00 00 00             runDataEnds 3
+00 00 00 00             maskCount 0
+18                      2-bit: ACG (pad)
+```
+
+The bytes here and in §15 are checked by the reference implementation's
+version 1 tests (`tests/v1_format.rs`).
+

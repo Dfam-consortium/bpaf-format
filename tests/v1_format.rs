@@ -143,7 +143,7 @@ impl SequenceSource for Mem {
 
 #[test]
 fn circular_belongs_to_the_target_sequence() {
-    // The tandem repeat of spec section 4.4.2: unit ACG, query CGACGTACAC.
+    // The tandem repeat of spec appendix A: unit ACG, query CGACGTACAC.
     let mut rec = Record::new(
         "chr1",
         "(ACG)n",
@@ -550,4 +550,174 @@ fn records_carry_tags_and_files_say_where_they_came_from() {
     let plain = Reader::from_vec(write(&many(40), options(Compression::None, 16))).unwrap();
     assert!(plain.tag_names().next().is_none() && plain.row_check().is_none());
     assert!(bpaf_format::encode_to_vec(&records[..1]).is_err());
+}
+
+/// Rewrite an uncompressed file's tail with `edit` applied to its raw bytes.
+fn with_tail(file: &[u8], edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    let n = file.len();
+    let tail_start = u64::from_le_bytes(file[n - 13..n - 5].try_into().unwrap()) as usize;
+    assert_eq!(file[tail_start], 0, "tail is not compressed");
+    let raw_len = file[tail_start + 1] as usize;
+    assert!(raw_len < 0x80 && file[tail_start + 2] as usize == raw_len);
+    let mut raw = file[tail_start + 3..tail_start + 3 + raw_len].to_vec();
+    edit(&mut raw);
+    let mut tail = vec![0, raw.len() as u8, raw.len() as u8];
+    tail.extend_from_slice(&raw);
+    let mut crc = !0u32;
+    for &b in &tail {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    let crc = !crc;
+    let mut out = file[..tail_start].to_vec();
+    out.extend_from_slice(&tail);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&file[n - 13..]);
+    out
+}
+
+#[test]
+fn kind_bits_that_contradict_each_other_are_refused() {
+    let none = Options { compression: Compression::None, ..Options::default() };
+    let mut w = Writer::new(Vec::new(), none).unwrap();
+    w.describe_query("q", Alphabet::Nucleotide, None).unwrap();
+    w.describe_target("t", Alphabet::Nucleotide, None).unwrap();
+    let good = w.finish().unwrap();
+    // raw tail: names 0 | 1 "q" kind | 1 "t" kind | ...
+    assert!(Reader::from_vec(with_tail(&good, |_| ())).is_ok());
+    for (at, kind) in [
+        (4, 0x81), // query: LENGTH_STATED without HAS_LENGTH
+        (4, 0x41), // query: PARTIAL without HAS_LETTERS
+        (4, 0x05), // query: CIRCULAR
+        (8, 0x05), // target: CIRCULAR without HAS_LENGTH
+    ] {
+        let bad = with_tail(&good, |raw| {
+            assert_eq!(raw[at], 0x01);
+            raw[at] = kind;
+        });
+        assert!(
+            matches!(Reader::from_vec(bad), Err(Error::InvalidSequence(_))),
+            "kind {kind:#04x} at {at}"
+        );
+    }
+    // A kind bit this version does not define (a two-byte varint).
+    let bad = with_tail(&good, |raw| {
+        raw.splice(4..5, [0x81, 0x02]);
+    });
+    assert!(matches!(Reader::from_vec(bad), Err(Error::InvalidSequence(_))));
+    // A tail section this version does not know is skipped and kept.
+    let more = with_tail(&good, |raw| {
+        assert_eq!(raw.pop(), Some(0));
+        raw.extend_from_slice(&[1, 77, 3, b'a', b'b', b'c']);
+    });
+    let r = Reader::from_vec(more).unwrap();
+    assert_eq!(r.unknown_sections(), [(77, b"abc".to_vec())]);
+    assert!(r.query_info("q").is_some());
+    // Bytes after the last section are refused.
+    let bad = with_tail(&good, |raw| raw.push(0));
+    assert!(matches!(Reader::from_vec(bad), Err(Error::BadBlock(_))));
+    // The writer refuses a circular target it has no length for.
+    let mut rec = plain("q", "t", 1, 1);
+    rec.target_circular = true;
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    w.write_record(&rec).unwrap();
+    assert!(matches!(w.finish(), Err(Error::InvalidSequence(_))));
+}
+
+#[test]
+fn alphabet_pairs_without_a_rule_are_refused() {
+    let mut w = Writer::new(Vec::new(), Options::default()).unwrap();
+    w.describe_query("p", Alphabet::Protein, None).unwrap();
+    w.describe_target("p2", Alphabet::Protein, None).unwrap();
+    // Protein against a sequence of unknown alphabet.
+    assert!(matches!(
+        w.write_record(&plain("p", "u", 1, 1)),
+        Err(Error::InvalidRecord(_))
+    ));
+    // ORIENT_C between two proteins.
+    let mut rec = plain("p", "p2", 1, 1);
+    rec.orient_c = true;
+    assert!(matches!(w.write_record(&rec), Err(Error::InvalidRecord(_))));
+    rec.orient_c = false;
+    w.write_record(&rec).unwrap();
+}
+
+#[test]
+fn the_empty_file_of_the_spec() {
+    let none = Options { compression: Compression::None, ..Options::default() };
+    let file = Writer::new(Vec::new(), none).unwrap().finish().unwrap();
+    let hex: Vec<String> = file.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex.join(" "),
+        "42 50 41 46 01 01 00 00 09 09 00 00 00 00 00 00 00 00 00 20 d3 8d fc \
+         07 00 00 00 00 00 00 00 42 50 41 46 01"
+    );
+}
+
+#[test]
+fn the_tandem_example_of_the_spec() {
+    // Appendix A.5.
+    let mut rec = Record::new(
+        "chr1",
+        "(ACG)n",
+        101,
+        110,
+        2,
+        11,
+        false,
+        Cigar::from_aligned("CGACGTAC-AC", "CGACG-ACGAC").unwrap(),
+    );
+    rec.target_circular = true;
+    let none = Options { compression: Compression::None, ..Options::default() };
+    let mut w = Writer::new(Vec::new(), none).unwrap();
+    w.add_target_sequence("(ACG)n", Alphabet::Nucleotide, b"ACG", true).unwrap();
+    w.write_record(&rec).unwrap();
+    let file = w.finish().unwrap();
+    // The record, after the block's five header bytes.
+    assert_eq!(
+        file[12..27],
+        [0x0e, 0x00, 0x65, 0x00, 0x02, 0x0a, 0x0a, 0x00, 0x00, 0x02, 0x05, 0x01, 0x02, 0x02, 0x02]
+    );
+    // The unit's letters, after the block's checksum.
+    assert_eq!(
+        file[31..48],
+        [1, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x18]
+    );
+    // Its table entry: name, kind, length 3, letters at 31, 17 bytes.
+    let entry = [0x06, b'(', b'A', b'C', b'G', b')', b'n', 0x2d, 0x03, 0x1f, 0x11];
+    assert!(file.windows(entry.len()).any(|w| w == entry));
+}
+
+#[test]
+fn the_one_record_file_of_the_spec() {
+    // Spec §15.2.
+    let none = Options { compression: Compression::None, ..Options::default() };
+    let mut w = Writer::new(Vec::new(), none).unwrap();
+    w.describe_query("chr1", Alphabet::Nucleotide, Some(1000)).unwrap();
+    w.add_target_sequence("AluY", Alphabet::Nucleotide, b"GGCCGGGCGC", false).unwrap();
+    let mut rec = Record::new(
+        "chr1",
+        "AluY",
+        101,
+        112,
+        1,
+        10,
+        false,
+        Cigar::from_aligned("AAAAACCAAAAA", "AAAAA--AAAAA").unwrap(),
+    );
+    rec.scoring_system = Some("m1".into());
+    rec.score = Some(42.0);
+    w.write_record(&rec).unwrap();
+    let file = w.finish().unwrap();
+    let hex: Vec<String> = file.iter().map(|b| format!("{b:02x}")).collect();
+    let spec = "42 50 41 46 01 01 00 \
+        00 00 01 0e 0e 0d 00 65 00 01 0c 0a 00 22 54 01 05 03 05 a7 cc a5 6d \
+        00 32 32 01 02 6d 31 01 04 63 68 72 31 89 01 e8 07 01 04 41 6c 75 59 19 0a \
+        5e dd 9b 82 e3 a3 82 01 4f 5b 88 7e 50 d5 a6 10 \
+        01 01 07 01 00 65 00 70 00 00 00 00 7a a5 bd fa \
+        1e 00 00 00 00 00 00 00 42 50 41 46 01";
+    assert_eq!(hex.join(" "), spec.split_whitespace().collect::<Vec<_>>().join(" "));
+    assert_eq!(file.len(), 100);
 }

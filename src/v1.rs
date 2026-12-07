@@ -42,8 +42,8 @@
 //!            one ends, and `whole` holds their letters end to end)
 //! tail    := codec:u8 , uleb(raw_len) , uleb(stored_len) , bytes[stored_len] , crc32:u32
 //! (raw)   := strings(mats) , seqtable(queries) , seqtable(targets) , index ,
-//!            tagdict , origin , meta
-//! seqtable:= uleb(count) , ( string(name) , kind:u8 , [uleb(length)] , [md5:16] ,
+//!            tagdict , origin , meta , sections
+//! seqtable:= uleb(count) , ( string(name) , uleb(kind) , [uleb(length)] , [md5:16] ,
 //!                            [uleb(letters_offset) , uleb(byte_len)] ){count}
 //! index   := sort:u8 , uleb(count) , ( uleb(offset) , uleb(n_records) ,
 //!            [ uleb(first_idx) , uleb(first_start) , uleb(last_idx) , uleb(reach) ] ){count}
@@ -55,6 +55,8 @@
 //!            [ uleb(matched) , uleb(masked) , uleb(differed) , uleb(no_sequence) ]
 //!            bits: 1 query file name, 2 target file name, 4 row check
 //! meta    := uleb(count) , ( string(key) , string(value) ){count}
+//! sections:= uleb(count) , ( uleb(id) , uleb(len) , bytes[len] ){count}
+//!            later additions to the tail; a reader skips an id it does not know
 //!
 //! Each crc32 (IEEE, as in gzip) covers its block or tail from the codec
 //! byte to the last stored byte. Stored letters carry no checksum or
@@ -141,15 +143,16 @@ fn uleb_len(x: u64) -> u64 {
 }
 
 mod kind {
-    pub const ALPHABET: u8 = 0x03;
-    pub const CIRCULAR: u8 = 0x04;
-    pub const HAS_LENGTH: u8 = 0x08;
-    pub const HAS_MD5: u8 = 0x10;
-    pub const HAS_LETTERS: u8 = 0x20;
+    pub const ALPHABET: u64 = 0x03;
+    pub const CIRCULAR: u64 = 0x04;
+    pub const HAS_LENGTH: u64 = 0x08;
+    pub const HAS_MD5: u64 = 0x10;
+    pub const HAS_LETTERS: u64 = 0x20;
     /// The stored letters cover only some stretches of the sequence.
-    pub const PARTIAL: u8 = 0x40;
+    pub const PARTIAL: u64 = 0x40;
     /// The length was stated by the alignment's source, not counted from letters.
-    pub const LENGTH_STATED: u8 = 0x80;
+    pub const LENGTH_STATED: u64 = 0x80;
+    pub const KNOWN: u64 = 0xff;
 }
 
 /// How the writer stores each block.
@@ -203,6 +206,21 @@ pub fn pair_kind(query: Alphabet, target: Alphabet) -> PairKind {
         (Alphabet::Nucleotide, Alphabet::Protein) => PairKind::NucleotideProtein,
         (Alphabet::Protein, Alphabet::Nucleotide) => PairKind::ProteinNucleotide,
         _ => PairKind::Same,
+    }
+}
+
+/// The rules of spec §5.5 that a record's two alphabets must satisfy.
+fn check_pair(query: Alphabet, target: Alphabet, orient_c: bool) -> Result<()> {
+    match (query, target) {
+        (Alphabet::Protein, Alphabet::Unknown) | (Alphabet::Unknown, Alphabet::Protein) => {
+            Err(Error::InvalidRecord(
+                "a protein is aligned to a sequence of unknown alphabet".into(),
+            ))
+        }
+        (Alphabet::Protein, Alphabet::Protein) if orient_c => Err(Error::InvalidRecord(
+            "ORIENT_C is set on a record between two proteins".into(),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -678,6 +696,7 @@ impl<W: Write> Writer<W> {
         let ti = self.sides[1].intern(&r.target_id);
         let q_alphabet = self.sides[0].entries[qi].info.alphabet;
         let t_alphabet = self.sides[1].entries[ti].info.alphabet;
+        check_pair(q_alphabet, t_alphabet, r.orient_c)?;
         if self.options.check_spans {
             let (qu, tu) = pair_kind(q_alphabet, t_alphabet).units();
             let (q_need, t_need) = cigar.ungapped_span_lengths();
@@ -907,6 +926,16 @@ impl<W: Write> Writer<W> {
     /// Write the last block, the tail and the footer, and return the sink.
     #[allow(clippy::needless_range_loop)]
     pub fn finish(mut self) -> Result<W> {
+        if let Some(e) = self.sides[1]
+            .entries
+            .iter()
+            .find(|e| e.info.circular && e.info.length.is_none())
+        {
+            return Err(Error::InvalidSequence(format!(
+                "{}: a circular target needs its length",
+                e.info.name
+            )));
+        }
         self.flush_block()?;
         // Stored letters go between the blocks and the tail, as they are, so
         // a span can be fetched without unpacking anything else.
@@ -943,7 +972,7 @@ impl<W: Write> Writer<W> {
                 // Stored letters identify the sequence themselves, so a digest
                 // is written only for a sequence that is not stored.
                 let md5 = e.info.md5.filter(|_| place.is_none() || e.info.partial);
-                let mut k = e.info.alphabet.code();
+                let mut k = e.info.alphabet.code() as u64;
                 if e.info.circular {
                     k |= kind::CIRCULAR;
                 }
@@ -962,7 +991,7 @@ impl<W: Write> Writer<W> {
                 if e.info.length.is_some() && e.info.length_stated {
                     k |= kind::LENGTH_STATED;
                 }
-                buf.push(k);
+                put_uleb(k, &mut buf);
                 if let Some(n) = e.info.length {
                     put_uleb(n, &mut buf);
                 }
@@ -1021,6 +1050,8 @@ impl<W: Write> Writer<W> {
             string(k, &mut buf);
             string(v, &mut buf);
         }
+        // Sections: version 1 defines none.
+        put_uleb(0, &mut buf);
         // The tail is one unit, compressed like a block.
         let packed = match self.options.compression {
             Compression::None => None,
@@ -1092,6 +1123,7 @@ pub struct Reader {
     blocks: Vec<Block>,
     n_records: u64,
     meta: Vec<(String, String)>,
+    sections: Vec<(u64, Vec<u8>)>,
     sort: SortOrder,
     tags: Vec<(String, u8)>,
     files: [Option<String>; 2],
@@ -1188,7 +1220,23 @@ impl Reader {
             let n = count(&mut c, "sequence table count")?;
             for i in 0..n {
                 let name = read_string(&mut c, "sequence name")?;
-                let k = c.u8("sequence kind")?;
+                let k = c.uleb("sequence kind")?;
+                let bad = if k & !kind::KNOWN != 0 {
+                    Some("unknown kind bits")
+                } else if k & kind::LENGTH_STATED != 0 && k & kind::HAS_LENGTH == 0 {
+                    Some("LENGTH_STATED without a length")
+                } else if k & kind::PARTIAL != 0 && k & kind::HAS_LETTERS == 0 {
+                    Some("PARTIAL without stored letters")
+                } else if k & kind::CIRCULAR != 0 && which == 0 {
+                    Some("CIRCULAR on a query")
+                } else if k & kind::CIRCULAR != 0 && k & kind::HAS_LENGTH == 0 {
+                    Some("CIRCULAR without a length")
+                } else {
+                    None
+                };
+                if let Some(what) = bad {
+                    return Err(Error::InvalidSequence(format!("{name}: {what}")));
+                }
                 let length = if k & kind::HAS_LENGTH != 0 {
                     Some(c.uleb("sequence length")?)
                 } else {
@@ -1216,7 +1264,7 @@ impl Reader {
                 sides[which].push(Stored {
                     info: SeqInfo {
                         name,
-                        alphabet: Alphabet::from_code(k & kind::ALPHABET)?,
+                        alphabet: Alphabet::from_code((k & kind::ALPHABET) as u8)?,
                         circular: k & kind::CIRCULAR != 0,
                         length,
                         md5,
@@ -1254,10 +1302,10 @@ impl Reader {
                     })
                 },
             };
-            if b.offset < HEADER_LEN as u64 || b.offset >= tail_start as u64 {
-                // (stored letters lie between the last block and the tail)
+            let after = blocks.last().map_or(HEADER_LEN as u64, |p: &Block| p.offset + 1);
+            if b.offset < after || b.offset >= tail_start as u64 {
                 return Err(Error::BadBlock(format!(
-                    "block offset {} is outside the block area",
+                    "block offset {} is out of order or outside the block area",
                     b.offset
                 )));
             }
@@ -1302,8 +1350,22 @@ impl Reader {
             let k = read_string(&mut c, "meta key")?;
             meta.push((k, read_string(&mut c, "meta value")?));
         }
+        // Sections added by later revisions; version 1 knows none and skips them.
+        let n = count(&mut c, "section count")?;
+        let mut sections = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = c.uleb("section id")?;
+            let len = c.uleb("section length")?;
+            if len > c.remaining() as u64 {
+                return Err(Error::Truncated { what: "section" });
+            }
+            sections.push((id, c.take(len as usize, "section")?.to_vec()));
+        }
+        if c.remaining() != 0 {
+            return Err(Error::BadBlock("bytes follow the tail's last section".into()));
+        }
 
-        Ok(Reader {
+        let reader = Reader {
             tail_raw_len: tail.len(),
             letters_bytes,
             data,
@@ -1314,11 +1376,29 @@ impl Reader {
             blocks,
             n_records,
             meta,
+            sections,
             sort,
             tags,
             files,
             row_check,
-        })
+        };
+        // Stored letters lie between the last block and the tail (spec §7).
+        // A last block too damaged to measure is reported when it is read.
+        let blocks_end = match reader.blocks.len().checked_sub(1).map(|i| reader.block_header(i, false)) {
+            Some(Ok((_, _, _, stored))) => {
+                stored.as_ptr() as usize - reader.data.as_ptr() as usize + stored.len() + 4
+            }
+            _ => HEADER_LEN,
+        };
+        for s in reader.sides.iter().flatten() {
+            if s.letters.is_some_and(|(at, _)| at < blocks_end) {
+                return Err(Error::InvalidSequence(format!(
+                    "{}: stored letters begin before the end of the last block",
+                    s.info.name
+                )));
+            }
+        }
+        Ok(reader)
     }
 
     /// The order of the records, as the writer verified it.
@@ -1396,6 +1476,12 @@ impl Reader {
 
     pub fn meta(&self) -> &[(String, String)] {
         &self.meta
+    }
+
+    /// Tail sections this reader does not interpret, as `(id, bytes)`.
+    /// Version 1 defines none; a later revision may add them.
+    pub fn unknown_sections(&self) -> &[(u64, Vec<u8>)] {
+        &self.sections
     }
 
     pub fn scoring_systems(&self) -> &[String] {
@@ -1616,6 +1702,7 @@ impl Reader {
                 })
         };
         let (q, t) = (side(0, qidx, "queries")?, side(1, tidx, "targets")?);
+        check_pair(q.alphabet, t.alphabet, fl & flags::ORIENT_C != 0)?;
         let rec = Record {
             query_id: q.name.clone(),
             target_id: t.name.clone(),

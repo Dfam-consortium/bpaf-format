@@ -10,7 +10,7 @@ pub mod flags {
     pub const HAS_EVAL: u8 = 0x04;
     pub const HAS_DIV: u8 = 0x08;
     pub const HAS_BITSCORE: u8 = 0x10;
-    /// Target coordinates wrap around the target (spec §4.4).
+    /// Target coordinates wrap around the target (v0 spec §4.4, v1 spec §5.6).
     pub const TARGET_CIRCULAR: u8 = 0x20;
     /// Bits 6-7; must be zero in version 0.
     pub const RESERVED: u8 = 0xC0;
@@ -43,7 +43,7 @@ pub trait SequenceSource {
 
     /// Length of the whole sequence, if the source knows it.
     ///
-    /// Needed to reconstruct a record with `target_circular` set (spec §4.4);
+    /// Needed to reconstruct a record with `target_circular` set (v0 spec §4.4, v1 spec §5.6);
     /// the default says the length is unknown.
     fn sequence_len(&self, _id: &str) -> Result<Option<u64>> {
         Ok(None)
@@ -65,7 +65,7 @@ pub struct Record {
     /// Target aligns on the `-` strand relative to the query.
     pub orient_c: bool,
     /// Target coordinates wrap around the target, so `target_end` may exceed the
-    /// target's length (spec §4.4). Set for tandem repeat records.
+    /// target's length (v0 spec §4.4, v1 spec §5.6). Set for tandem repeat records.
     pub target_circular: bool,
     pub scoring_system: Option<String>,
     pub score: Option<f32>,
@@ -267,7 +267,7 @@ impl Record {
         })
     }
 
-    /// Target letters for a `target_circular` record (spec §4.4): the target laid
+    /// Target letters for a `target_circular` record (v0 spec §4.4, v1 spec §5.6): the target laid
     /// end to end, read over `[target_start, target_end]`, on `target_strand()`.
     fn circular_target_letters<T: SequenceSource + ?Sized>(&self, target_src: &T) -> Result<String> {
         let len = target_src.sequence_len(&self.target_id)?.ok_or_else(|| {
