@@ -5,8 +5,11 @@
 //!
 //! BPAF stores pairwise alignments as coordinates plus a compact CIGAR, with query,
 //! target, and scoring-system names interned into three string tables. Sequence
-//! letters are not stored; aligned rows are reconstructed on demand from the
-//! original sequences via [`Record::reconstruct`].
+//! letters are not stored by default; aligned rows are reconstructed on demand
+//! from the original sequences via [`Record::reconstruct`]. The optional
+//! `EXT_SEQUENCES` extension embeds sequences in the file: write them with
+//! [`Writer::with_sequences`] and read them back with
+//! [`Reader::query_sequences`] and [`Reader::target_sequences`].
 //!
 //! ```
 //! use bpaf_format::{Cigar, Reader, Record, encode_to_vec};
@@ -28,16 +31,23 @@
 #![forbid(unsafe_code)]
 
 mod cigar;
+mod crc32;
 mod error;
+mod md5;
 mod reader;
 mod record;
+mod seq;
+pub mod translate;
+pub mod v1;
 mod varint;
 mod writer;
 
 pub use cigar::{Cigar, Pair, Reference};
 pub use error::{Error, Result};
+pub use md5::{hex, sequence_md5};
 pub use reader::{Reader, Records, Tables};
-pub use record::{flags, Record, SequenceSource, Strand, UNKNOWN_SCORING_SYSTEM};
+pub use record::{flags, Record, SequenceSource, Strand, TagValue, UNKNOWN_SCORING_SYSTEM};
+pub use seq::{complement, encode_sequence, EmbeddedSequences, SeqEntry};
 pub use varint::{unzigzag, zigzag};
 pub use writer::{encode_to_path, encode_to_vec, Writer};
 
@@ -47,9 +57,15 @@ pub const MAGIC: &[u8; 5] = b"BPAF\x01";
 /// Format version implemented by this crate.
 pub const VERSION: u8 = 0;
 
-/// Extensions bitfield written by this crate. The crate writes no extension data;
-/// spec §7.2 lists the bits that are defined (`0x01` = sequence letters).
+/// Extensions bitfield written by [`Writer::new`]: no extension data.
 pub const EXTENSIONS: u8 = 0;
+
+/// Header `extensions` bit: the `qseqs` and `tseqs` sequence-letter tables
+/// follow `mats` (spec §6.2). Written by [`Writer::with_sequences`].
+pub const EXT_SEQUENCES: u8 = 0x01;
+
+/// Every extension bit this crate reads.
+pub const KNOWN_EXTENSIONS: u8 = EXT_SEQUENCES;
 
 /// `MAGIC` + `version` + `extensions`.
 pub const HEADER_LEN: usize = MAGIC.len() + 2;

@@ -10,6 +10,11 @@ keywords = ["bioinformatics", "alignment", "binary-format", "cigar"]
 categories = ["science", "encoding"]
 
 [dependencies]
+zstd = { version = "0.14.5", optional = true }
 
 [profile.release]
 opt-level = 3
+
+[features]
+default = ["zstd"]
+zstd = ["dep:zstd"]

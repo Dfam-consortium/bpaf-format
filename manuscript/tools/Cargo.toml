@@ -1,0 +1,11 @@
+[package]
+name = "bpaf-manuscript-tools"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bpaf-format = { path = "../.." }
+
+[profile.release]
+opt-level = 3

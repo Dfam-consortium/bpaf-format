@@ -5,14 +5,16 @@
 //! hold (e.g. an mmap) and avoid a copy.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
 use crate::cigar::Cigar;
 use crate::error::{Error, Result};
 use crate::record::{flags, Record, UNKNOWN_SCORING_SYSTEM};
+use crate::seq::{EmbeddedSequences, SeqEntry};
 use crate::varint::Cursor;
-use crate::{EXTENSIONS, FOOTER_LEN, HEADER_LEN, MAGIC, VERSION};
+use crate::{EXT_SEQUENCES, FOOTER_LEN, HEADER_LEN, KNOWN_EXTENSIONS, MAGIC, VERSION};
 
 /// The three interned string tables (spec §6.1).
 #[derive(Debug, Clone, Default)]
@@ -28,6 +30,10 @@ pub struct Reader<'a> {
     extensions: u8,
     tables_start: usize,
     tables: Tables,
+    /// Byte range of each `qseqs` / `tseqs` entry; empty when the file has no
+    /// sequence tables. A zero-length range is an entry that is not stored.
+    qseqs: Vec<(usize, usize)>,
+    tseqs: Vec<(usize, usize)>,
 }
 
 impl Reader<'static> {
@@ -77,7 +83,20 @@ impl<'a> Reader<'a> {
         }
         let tables_start = tables_start as usize;
 
-        let tables = read_tables(&data, tables_start, len - FOOTER_LEN)?;
+        let mut c = Cursor::new(&data, tables_start, len - FOOTER_LEN);
+        let tables = Tables {
+            qids: read_table(&mut c, "qids")?,
+            tids: read_table(&mut c, "tids")?,
+            mats: read_table(&mut c, "mats")?,
+        };
+        let (qseqs, tseqs) = if extensions & EXT_SEQUENCES != 0 {
+            (
+                read_seq_table(&mut c, "qseqs", tables.qids.len())?,
+                read_seq_table(&mut c, "tseqs", tables.tids.len())?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok(Reader {
             data,
@@ -85,6 +104,8 @@ impl<'a> Reader<'a> {
             extensions,
             tables_start,
             tables,
+            qseqs,
+            tseqs,
         })
     }
 
@@ -97,10 +118,48 @@ impl<'a> Reader<'a> {
         self.extensions
     }
 
-    /// True if any extension bit is set. This crate decodes no extension data, so
-    /// that includes `0x01` (sequence-letter tables, spec §6.2), which it skips.
+    /// True if an extension bit this crate does not implement is set. Its data
+    /// is skipped (spec §7.2).
     pub fn has_unknown_extensions(&self) -> bool {
-        self.extensions & !EXTENSIONS != 0
+        self.extensions & !KNOWN_EXTENSIONS != 0
+    }
+
+    /// True if the file has the `qseqs` and `tseqs` tables (spec §6.2). Any one
+    /// entry may still be "not stored".
+    pub fn has_sequences(&self) -> bool {
+        self.extensions & EXT_SEQUENCES != 0
+    }
+
+    /// The stored query sequences, as a source for [`Record::reconstruct`].
+    /// Every stored entry is validated here, once.
+    pub fn query_sequences(&self) -> Result<EmbeddedSequences<'_>> {
+        self.embedded(&self.tables.qids, &self.qseqs)
+    }
+
+    /// The stored target sequences, as a source for [`Record::reconstruct`].
+    /// Every stored entry is validated here, once.
+    pub fn target_sequences(&self) -> Result<EmbeddedSequences<'_>> {
+        self.embedded(&self.tables.tids, &self.tseqs)
+    }
+
+    fn embedded<'s>(
+        &'s self,
+        ids: &'s [String],
+        ranges: &[(usize, usize)],
+    ) -> Result<EmbeddedSequences<'s>> {
+        let mut entries = HashMap::new();
+        for (id, &(start, len)) in ids.iter().zip(ranges) {
+            if len > 0 {
+                let entry = SeqEntry::parse(&self.data[start..start + len]).map_err(|e| match e {
+                    crate::Error::InvalidSequence(m) => {
+                        crate::Error::InvalidSequence(format!("{id}: {m}"))
+                    }
+                    other => other,
+                })?;
+                entries.insert(id.as_str(), entry);
+            }
+        }
+        Ok(EmbeddedSequences::new(entries))
     }
 
     pub fn tables(&self) -> &Tables {
@@ -140,13 +199,32 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn read_tables(data: &[u8], start: usize, end: usize) -> Result<Tables> {
-    let mut c = Cursor::new(data, start, end);
-    Ok(Tables {
-        qids: read_table(&mut c, "qids")?,
-        tids: read_table(&mut c, "tids")?,
-        mats: read_table(&mut c, "mats")?,
-    })
+/// Walk one sequence-letter table (spec §6.2), noting where each entry lies.
+fn read_seq_table(
+    c: &mut Cursor<'_>,
+    name: &'static str,
+    ids: usize,
+) -> Result<Vec<(usize, usize)>> {
+    let count = c.uleb("sequence table count")?;
+    if count != ids as u64 {
+        return Err(Error::BadSequenceTable {
+            table: name,
+            entries: count,
+            ids,
+        });
+    }
+    let mut out = Vec::with_capacity(ids);
+    for _ in 0..count {
+        let n = c.uleb("sequence entry length")?;
+        if n > c.remaining() as u64 {
+            return Err(Error::Truncated {
+                what: "sequence entry",
+            });
+        }
+        out.push((c.pos(), n as usize));
+        c.take(n as usize, "sequence entry")?;
+    }
+    Ok(out)
 }
 
 fn read_table(c: &mut Cursor<'_>, name: &'static str) -> Result<Vec<String>> {
@@ -296,6 +374,7 @@ fn decode_record(data: &[u8], pos: usize, end: usize, tables: &Tables) -> Result
         div_pm,
         bit_score,
         cigar: Some(cigar),
+        tags: Vec::new(),
     };
 
     Ok((rec, body_end))

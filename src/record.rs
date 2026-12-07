@@ -73,6 +73,26 @@ pub struct Record {
     pub div_pm: Option<u16>,
     pub bit_score: Option<f32>,
     pub cigar: Option<Cigar>,
+    /// Extra named values (version 1 files only), in the order given.
+    pub tags: Vec<(String, TagValue)>,
+}
+
+/// The value of a record tag.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TagValue {
+    Int(i64),
+    Float(f32),
+    Text(String),
+}
+
+impl std::fmt::Display for TagValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TagValue::Int(v) => write!(f, "{v}"),
+            TagValue::Float(v) => write!(f, "{v}"),
+            TagValue::Text(v) => f.write_str(v),
+        }
+    }
 }
 
 impl Record {
@@ -111,6 +131,7 @@ impl Record {
             div_pm: None,
             bit_score: None,
             cigar: Some(cigar),
+            tags: Vec::new(),
         }
     }
 

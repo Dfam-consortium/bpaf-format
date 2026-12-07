@@ -1,0 +1,146 @@
+2226 0.00 0.00 0.00 chr2L 1 254 (23513458) DMTelSat23#Satellite 205 458 (0) m_b1s001i0 1
+
+  chr2L                  1 CGACAATGCACGACAGAGGAAGCAGAACAGATATTTAGATTGCCTCTCAT 50
+                                                                             
+  DMTelSat23#Sa        205 CGACAATGCACGACAGAGGAAGCAGAACAGATATTTAGATTGCCTCTCAT 254
+
+  chr2L                 51 TTTCTCTCCCATATTATAGGGAGAAATATGATCGCGTATGCGAGAGTAGT 100
+                                                                             
+  DMTelSat23#Sa        255 TTTCTCTCCCATATTATAGGGAGAAATATGATCGCGTATGCGAGAGTAGT 304
+
+  chr2L                101 GCCAACATATTGTGCTCTTTGATTTTTTGGCAACCCAAAATGGTGGCGGA 150
+                                                                             
+  DMTelSat23#Sa        305 GCCAACATATTGTGCTCTTTGATTTTTTGGCAACCCAAAATGGTGGCGGA 354
+
+  chr2L                151 TGAACGAGATGATAATATATTCAAGTTGCCGCTAATCAGAAATAAATTCA 200
+                                                                             
+  DMTelSat23#Sa        355 TGAACGAGATGATAATATATTCAAGTTGCCGCTAATCAGAAATAAATTCA 404
+
+  chr2L                201 TTGCAACGTTAAATACAGCACAATATATGATCGCGTATGCGAGAGTAGTG 250
+                                                                             
+  DMTelSat23#Sa        405 TTGCAACGTTAAATACAGCACAATATATGATCGCGTATGCGAGAGTAGTG 454
+
+  chr2L                251 CCAA 254
+                               
+  DMTelSat23#Sa        455 CCAA 458
+
+Matrix = 20p39g.matrix
+Kimura (with divCpGMod) = 0.00
+CpG sites = 0, Kimura (unadjusted) = 0.00
+Transitions / transversions = 1.00 (0/0)
+Gap_init rate = 0.00 (0 / 253), avg. gap size = 0.0 (0 / 0)
+
+974 5.59 17.93 2.84 chr2L 225 408 (23513304) DMTelSat23#Satellite 112 322 (136) m_b1s001i1 1
+
+  chr2L                225 ATATGATCGCGTATGCGAGAGTAGTGCCAACATATTGTGC--------TA 266
+                                                               v   --------  
+  DMTelSat23#Sa        112 ATATGATCGCGTATGCGAGAGTAGTGCCAACATATTCTGCTCTCTATATA 161
+
+  chr2L                267 ATGAGTGCCTCTCGTTCTCTGTCTTATATTACCGCAAACCCAAAAAGACA 316
+                               v        i --          v                vv    
+  DMTelSat23#Sa        162 ATGACTGCCTCTCAT--TCTGTCTTATTTTACCGCAAACCCAAATCGACA 209
+
+  chr2L                317 ATACACGACAGAGAGAGAGAGCAGCGGAGATATTTAGATTGCCT---ATT 363
+                             i          -  ---     viv                 ---   
+  DMTelSat23#Sa        210 ATGCACGACAGAG-GA---AGCAGAACAGATATTTAGATTGCCTCTCATT 255
+
+  chr2L                364 ----------------------AAATATGATCGCGTATGCGAGAGTAGTG 391
+                           ----------------------                            
+  DMTelSat23#Sa        256 TTCTCTCCCATATTATAGGGAGAAATATGATCGCGTATGCGAGAGTAGTG 305
+
+  chr2L                392 CCAACATATTGTGCTCT 408
+                                            
+  DMTelSat23#Sa        306 CCAACATATTGTGCTCT 322
+
+Matrix = 20p39g.matrix
+Kimura (with divCpGMod) = 5.84
+CpG sites = 3, Kimura (unadjusted) = 5.84
+Transitions / transversions = 0.43 (3/7)
+Gap_init rate = 0.05 (9 / 183), avg. gap size = 4.33 (39 / 9)
+
+4002 0.22 0.00 0.00 chr2L 255 712 (23513000) DMTelSat23#Satellite 1 458 (0) m_b1s001i2 1
+
+  chr2L                255 CATATTGTGCTAATGAGTGCCTCTCGTTCTCTGTCTTATATTACCGCAAA 304
+                                                                             
+  DMTelSat23#Sa          1 CATATTGTGCTAATGAGTGCCTCTCGTTCTCTGTCTTATATTACCGCAAA 50
+
+  chr2L                305 CCCAAAAAGACAATACACGACAGAGAGAGAGAGCAGCGGAGATATTTAGA 354
+                                                                             
+  DMTelSat23#Sa         51 CCCAAAAAGACAATACACGACAGAGAGAGAGAGCAGCGGAGATATTTAGA 100
+
+  chr2L                355 TTGCCTATTAAATATGATCGCGTATGCGAGAGTAGTGCCAACATATTGTG 404
+                                                                          v  
+  DMTelSat23#Sa        101 TTGCCTATTAAATATGATCGCGTATGCGAGAGTAGTGCCAACATATTCTG 150
+
+  chr2L                405 CTCTCTATATAATGACTGCCTCTCATTCTGTCTTATTTTACCGCAAACCC 454
+                                                                             
+  DMTelSat23#Sa        151 CTCTCTATATAATGACTGCCTCTCATTCTGTCTTATTTTACCGCAAACCC 200
+
+  chr2L                455 AAATCGACAATGCACGACAGAGGAAGCAGAACAGATATTTAGATTGCCTC 504
+                                                                             
+  DMTelSat23#Sa        201 AAATCGACAATGCACGACAGAGGAAGCAGAACAGATATTTAGATTGCCTC 250
+
+  chr2L                505 TCATTTTCTCTCCCATATTATAGGGAGAAATATGATCGCGTATGCGAGAG 554
+                                                                             
+  DMTelSat23#Sa        251 TCATTTTCTCTCCCATATTATAGGGAGAAATATGATCGCGTATGCGAGAG 300
+
+  chr2L                555 TAGTGCCAACATATTGTGCTCTTTGATTTTTTGGCAACCCAAAATGGTGG 604
+                                                                             
+  DMTelSat23#Sa        301 TAGTGCCAACATATTGTGCTCTTTGATTTTTTGGCAACCCAAAATGGTGG 350
+
+  chr2L                605 CGGATGAACGAGATGATAATATATTCAAGTTGCCGCTAATCAGAAATAAA 654
+                                                                             
+  DMTelSat23#Sa        351 CGGATGAACGAGATGATAATATATTCAAGTTGCCGCTAATCAGAAATAAA 400
+
+  chr2L                655 TTCATTGCAACGTTAAATACAGCACAATATATGATCGCGTATGCGAGAGT 704
+                                                                             
+  DMTelSat23#Sa        401 TTCATTGCAACGTTAAATACAGCACAATATATGATCGCGTATGCGAGAGT 450
+
+  chr2L                705 AGTGCCAA 712
+                                   
+  DMTelSat23#Sa        451 AGTGCCAA 458
+
+Matrix = 20p39g.matrix
+Kimura (with divCpGMod) = 0.22
+CpG sites = 0, Kimura (unadjusted) = 0.22
+Transitions / transversions = 0.00 (0/1)
+Gap_init rate = 0.00 (0 / 457), avg. gap size = 0.0 (0 / 0)
+
+533 5.74 0.00 17.78 chr2L 9888 9993 (23503719) C DNAREP1_DM#RC/Helentron (609) 96 7 m_b1s001i28 4
+
+  chr2L               9888 TATATACTTTATATGGTCGGAAAAGCTTCCTTCTGCCTGTAACATACTTC 9937
+                                                  v                v        i
+C DNAREP1_DM#RC         96 TATATACTTTATATGGTCGGAAACGCTTCCTTCTGCCTGTTACATACTTT 47
+
+  chr2L               9938 TCAACGAATCTACAATACTATTGTATATACTATACCTTTTACTATACGAG 9987
+                                       ----------     i------         v      
+C DNAREP1_DM#RC         46 TCAACGAATCTA----------GTATAC------CCTTTTACTCTACGAG 13
+
+  chr2L               9988 TAACGG 9993
+                                 
+C DNAREP1_DM#RC         12 TAACGG 7
+
+Matrix = 20p39g.matrix
+Kimura (with divCpGMod) = 5.77
+CpG sites = 2, Kimura (unadjusted) = 5.77
+Transitions / transversions = 0.67 (2/3)
+Gap_init rate = 0.15 (16 / 105), avg. gap size = 1.00 (16 / 16)
+
+
+362 21.11 1.11 0.00 chr2L 15866 15955 (23497757) C DNAREP1_DM#RC/Helentron (614) 91 1 m_b1s001i29 5
+
+  chr2L              15866 ACTTTATAGAGTCGGGAACGCTTTCTTAAACCATTTACATACTTTT-ACC 15914
+                                   vi     i       i   vvi  vv            - v 
+C DNAREP1_DM#RC         91 ACTTTATATGGTCGGAAACGCTTCCTTCTGCCTGTTACATACTTTTCAAC 42
+
+  chr2L              15915 GAATCTAATACAGCATTTTTCTTTACAATTAACGGGAATAA 15955
+                                  i  i v v    v  i   i v       v    
+C DNAREP1_DM#RC         41 GAATCTAGTATACCCTTTTACTCTACGAGTAACGGGTATAA 1
+
+Matrix = 20p39g.matrix
+Kimura (with divCpGMod) = 23.43
+CpG sites = 8, Kimura (unadjusted) = 24.84
+Transitions / transversions = 0.73 (8/11)
+Gap_init rate = 0.01 (1 / 89), avg. gap size = 1.00 (1 / 1)
+
+

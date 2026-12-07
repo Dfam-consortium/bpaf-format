@@ -7,8 +7,9 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::record::{flags, Record, UNKNOWN_SCORING_SYSTEM};
+use crate::seq::encode_sequence;
 use crate::varint::put_uleb;
-use crate::{EXTENSIONS, MAGIC, VERSION};
+use crate::{EXTENSIONS, EXT_SEQUENCES, MAGIC, VERSION};
 
 #[derive(Default)]
 struct Interner {
@@ -40,17 +41,40 @@ pub struct Writer<W: Write> {
     mats: Interner,
     scratch: Vec<u8>,
     check_spans: bool,
+    /// Packed entries by table index, when the file has sequence tables.
+    seqs: Option<[HashMap<u64, Vec<u8>>; 2]>,
 }
 
 impl Writer<BufWriter<File>> {
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
         Writer::new(BufWriter::new(File::create(path)?))
     }
+
+    /// Like [`Writer::create`], for a file with sequence tables
+    /// (see [`Writer::with_sequences`]).
+    pub fn create_with_sequences(path: impl AsRef<Path>) -> Result<Self> {
+        Writer::with_sequences(BufWriter::new(File::create(path)?))
+    }
 }
 
 impl<W: Write> Writer<W> {
     /// Writes the 7-byte header immediately.
     pub fn new(sink: W) -> Result<Self> {
+        Writer::start(sink, false)
+    }
+
+    /// A writer for a file with the `EXT_SEQUENCES` tables (spec §6.2).
+    ///
+    /// The header says whether the tables exist and is written first, so this
+    /// has to be chosen up front. Give sequences with
+    /// [`Writer::add_query_sequence`] and [`Writer::add_target_sequence`] at any
+    /// point before [`Writer::finish`]; an id without one is written as "not
+    /// stored". Packed sequences are held in memory until `finish`.
+    pub fn with_sequences(sink: W) -> Result<Self> {
+        Writer::start(sink, true)
+    }
+
+    fn start(sink: W, sequences: bool) -> Result<Self> {
         let mut w = Writer {
             sink,
             written: 0,
@@ -59,10 +83,51 @@ impl<W: Write> Writer<W> {
             mats: Interner::default(),
             scratch: Vec::with_capacity(64),
             check_spans: true,
+            seqs: sequences.then(Default::default),
         };
         w.raw(MAGIC)?;
-        w.raw(&[VERSION, EXTENSIONS])?;
+        let extensions = if sequences { EXT_SEQUENCES } else { EXTENSIONS };
+        w.raw(&[VERSION, extensions])?;
         Ok(w)
+    }
+
+    /// Store the whole forward-strand sequence of query `id` in the file.
+    ///
+    /// Lower-case letters are kept as soft-masking. Fails on a letter outside
+    /// `ACGTBDHKMNRSVWXY`, on a second sequence for the same id, and on a writer
+    /// not made by [`Writer::with_sequences`]. The id need not have been used in
+    /// a record yet.
+    pub fn add_query_sequence(&mut self, id: &str, seq: &[u8]) -> Result<()> {
+        self.add_sequence(0, id, seq)
+    }
+
+    /// Store the whole forward-strand sequence of target `id` in the file.
+    /// See [`Writer::add_query_sequence`].
+    pub fn add_target_sequence(&mut self, id: &str, seq: &[u8]) -> Result<()> {
+        self.add_sequence(1, id, seq)
+    }
+
+    fn add_sequence(&mut self, which: usize, id: &str, seq: &[u8]) -> Result<()> {
+        let Some(seqs) = self.seqs.as_mut() else {
+            return Err(Error::SequenceNotAccepted(
+                "the writer was not created with Writer::with_sequences".into(),
+            ));
+        };
+        let entry = encode_sequence(seq).map_err(|e| match e {
+            Error::InvalidSequence(m) => Error::InvalidSequence(format!("{id}: {m}")),
+            other => other,
+        })?;
+        let idx = if which == 0 {
+            self.qids.intern(id)
+        } else {
+            self.tids.intern(id)
+        };
+        if seqs[which].insert(idx, entry).is_some() {
+            return Err(Error::SequenceNotAccepted(format!(
+                "{id} was given a sequence twice"
+            )));
+        }
+        Ok(())
     }
 
     /// Verify each record's CIGAR against its coordinates before writing (default `true`).
@@ -85,6 +150,9 @@ impl<W: Write> Writer<W> {
         r.validate_coords()?;
         if self.check_spans {
             r.validate_spans()?;
+        }
+        if !r.tags.is_empty() {
+            return Err(Error::InvalidRecord("version 0 cannot hold record tags".into()));
         }
 
         let qidx = self.qids.intern(&r.query_id);
@@ -179,6 +247,23 @@ impl<W: Write> Writer<W> {
                 buf.extend_from_slice(s.as_bytes());
             }
             self.raw(&buf)?;
+        }
+
+        // qseqs then tseqs, one entry per id, in table order (spec §6.2).
+        if let Some(seqs) = self.seqs.take() {
+            for (which, entries) in seqs.iter().enumerate() {
+                let ids = tables[which].len() as u64;
+                let mut prefix = Vec::new();
+                put_uleb(ids, &mut prefix);
+                self.raw(&prefix)?;
+                for idx in 0..ids {
+                    let entry = entries.get(&idx).map(Vec::as_slice).unwrap_or(&[]);
+                    prefix.clear();
+                    put_uleb(entry.len() as u64, &mut prefix);
+                    self.raw(&prefix)?;
+                    self.raw(entry)?;
+                }
+            }
         }
 
         self.raw(&tables_start.to_le_bytes())?;

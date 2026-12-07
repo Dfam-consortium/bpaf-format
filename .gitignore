@@ -3,3 +3,4 @@ Cargo.lock
 claude-notes/
 CLAUDE.md
 __pycache__/
+manuscript/tools/target/

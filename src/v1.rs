@@ -1,0 +1,1987 @@
+//! Experimental BPAF version 1: a build-once, read-many layout.
+//!
+//! This module is a trial of changes discussed for the next format version.
+//! Nothing here is specified yet and the layout may change.
+//!
+//! What differs from version 0:
+//!
+//! * Records are grouped into **blocks**. A block is compressed as a whole
+//!   (zstd) or stored as is, and a block index in the tail gives the offset,
+//!   record count and first position of each, so a record can be reached by
+//!   number without reading the blocks before it. Inside a block the records
+//!   are rows, laid out as in version 0.
+//! * There is **one table per side** for sequences. An entry holds the name
+//!   and, optionally, the alphabet, length, MD5 of the letters, whether the
+//!   sequence is circular, and the letters themselves.
+//! * A sequence may be **protein**. A record between a nucleotide sequence
+//!   and a protein keeps its coordinates in each sequence's own units and
+//!   writes its gap list in nucleotide equivalents (see [`crate::translate`]).
+//! * Each of the four leading fields of a record (`qidx`, `q_start`, `tidx`,
+//!   `t_start`) may be stored as a signed difference from the record before it
+//!   in the block. The writer chooses per block and per field, whichever takes
+//!   fewer bytes, and says so in the block's `delta` byte (see [`delta`]).
+//! * `flags` is a varint, a whole-number score is stored as a varint, and
+//!   "circular" belongs to the target sequence, not to the record.
+//!
+//! ```text
+//! block   := codec:u8 , delta:u8 , uleb(n_records) , uleb(raw_len) , uleb(stored_len) ,
+//!            bytes[stored_len]
+//! raw     := ( uleb(reclen) , body[reclen] ){n_records}
+//! body    := qidx q_start tidx t_start q_len t_len midx flags [score] [evalue] [div] [bits] gaplist
+//! file    := MAGIC version=1 reserved=0 , block* , letters* , tail , tail_start:u64 , MAGIC
+//! block   := codec:u8 , delta:u8 , uleb(n_records) , uleb(raw_len) , uleb(stored_len) ,
+//!            bytes[stored_len] , crc32:u32
+//! raw     := ( uleb(reclen) , body[reclen] ){n_records}
+//! body    := qidx q_start tidx t_start q_len t_len midx flags
+//!            [score] [evalue] [div] [bits] [tags] gaplist
+//! tags    := uleb(count) , ( uleb(tag_number) , value ){count}
+//!            value: ZigZag varint, float32, or string, by the tag's type
+//! letters := whole | uleb(n) , ( uleb(gap) , uleb(len) ){n} , whole
+//!            (the second form, for a sequence marked partial, holds only
+//!            some stretches: each starts `gap` letters after the previous
+//!            one ends, and `whole` holds their letters end to end)
+//! tail    := codec:u8 , uleb(raw_len) , uleb(stored_len) , bytes[stored_len] , crc32:u32
+//! (raw)   := strings(mats) , seqtable(queries) , seqtable(targets) , index ,
+//!            tagdict , origin , meta
+//! seqtable:= uleb(count) , ( string(name) , kind:u8 , [uleb(length)] , [md5:16] ,
+//!                            [uleb(letters_offset) , uleb(byte_len)] ){count}
+//! index   := sort:u8 , uleb(count) , ( uleb(offset) , uleb(n_records) ,
+//!            [ uleb(first_idx) , uleb(first_start) , uleb(last_idx) , uleb(reach) ] ){count}
+//!            sort: 0 unsorted, 1 by query then query start, 2 by target then
+//!            target start; the bracketed fields are present unless 0 and
+//!            describe the sorted side
+//! tagdict := uleb(count) , ( string(name) , type:u8 ){count}   type: 0 int, 1 float, 2 text
+//! origin  := bits:u8 , [string(query_file)] , [string(target_file)] ,
+//!            [ uleb(matched) , uleb(masked) , uleb(differed) , uleb(no_sequence) ]
+//!            bits: 1 query file name, 2 target file name, 4 row check
+//! meta    := uleb(count) , ( string(key) , string(value) ){count}
+//!
+//! Each crc32 (IEEE, as in gzip) covers its block or tail from the codec
+//! byte to the last stored byte. Stored letters carry no checksum or
+//! digest: a digest ties a name to a sequence held elsewhere, and a
+//! sequence stored in the file needs no such tie.
+//! ```
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use crate::cigar::Cigar;
+use crate::crc32::crc32;
+use crate::error::{Error, Result};
+use crate::md5::sequence_md5;
+use crate::record::{Record, SequenceSource, Strand, TagValue, UNKNOWN_SCORING_SYSTEM};
+use crate::seq::{complement, encode_sequence, SeqEntry};
+use crate::translate::{reconstruct_translated, PairKind, RowUnit};
+use crate::varint::{put_uleb, zigzag, Cursor};
+use crate::{FOOTER_LEN, HEADER_LEN, MAGIC};
+
+/// The `version` byte of the files this module reads and writes.
+pub const VERSION: u8 = 1;
+
+/// Records per block unless [`Options::block_records`] says otherwise.
+pub const DEFAULT_BLOCK_RECORDS: u32 = 4096;
+
+const CODEC_NONE: u8 = 0;
+const CODEC_ZSTD: u8 = 1;
+/// A block larger than this when decompressed is refused.
+const MAX_BLOCK_BYTES: u64 = 1 << 30;
+
+/// Record `flags` bits. Bits 0 to 4 mean what they do in version 0.
+pub mod flags {
+    pub const ORIENT_C: u64 = 0x01;
+    pub const HAS_SCORE: u64 = 0x02;
+    pub const HAS_EVAL: u64 = 0x04;
+    pub const HAS_DIV: u64 = 0x08;
+    pub const HAS_BITSCORE: u64 = 0x10;
+    /// With `HAS_SCORE`: the score is a ZigZag varint, not a `float32`.
+    pub const SCORE_INT: u64 = 0x20;
+    /// Tags follow the fixed fields.
+    pub const HAS_TAGS: u64 = 0x40;
+    pub const KNOWN: u64 = 0x7f;
+}
+
+/// Bits of a block's `delta` byte: which leading fields are differences.
+///
+/// An index is a difference from the previous record's index. A start is a
+/// difference from the previous record's start when that record is on the
+/// same sequence, and from 0 otherwise. All four begin at 0 in every block.
+pub mod delta {
+    pub const QIDX: u8 = 0x01;
+    pub const Q_START: u8 = 0x02;
+    pub const TIDX: u8 = 0x04;
+    pub const T_START: u8 = 0x08;
+    pub const KNOWN: u8 = 0x0f;
+}
+
+/// The four leading fields of the previous record in a block.
+#[derive(Default, Clone, Copy)]
+struct Lead {
+    qidx: u64,
+    q_start: u64,
+    tidx: u64,
+    t_start: u64,
+}
+
+impl Lead {
+    /// What each field of `next` is measured from, in body order.
+    fn bases(&self, next_qidx: u64, next_tidx: u64) -> [u64; 4] {
+        [
+            self.qidx,
+            if next_qidx == self.qidx { self.q_start } else { 0 },
+            self.tidx,
+            if next_tidx == self.tidx { self.t_start } else { 0 },
+        ]
+    }
+}
+
+fn uleb_len(x: u64) -> u64 {
+    (64 - (x | 1).leading_zeros() as u64).div_ceil(7)
+}
+
+mod kind {
+    pub const ALPHABET: u8 = 0x03;
+    pub const CIRCULAR: u8 = 0x04;
+    pub const HAS_LENGTH: u8 = 0x08;
+    pub const HAS_MD5: u8 = 0x10;
+    pub const HAS_LETTERS: u8 = 0x20;
+    /// The stored letters cover only some stretches of the sequence.
+    pub const PARTIAL: u8 = 0x40;
+    /// The length was stated by the alignment's source, not counted from letters.
+    pub const LENGTH_STATED: u8 = 0x80;
+}
+
+/// How the writer stores each block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    /// Blocks are stored as they are.
+    None,
+    /// Blocks are compressed with zstd at this level (1 to 22).
+    Zstd(i32),
+}
+
+/// The kind of letters a sequence holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Alphabet {
+    #[default]
+    Unknown,
+    Nucleotide,
+    Protein,
+}
+
+impl Alphabet {
+    fn code(self) -> u8 {
+        match self {
+            Alphabet::Unknown => 0,
+            Alphabet::Nucleotide => 1,
+            Alphabet::Protein => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Result<Alphabet> {
+        match c {
+            0 => Ok(Alphabet::Unknown),
+            1 => Ok(Alphabet::Nucleotide),
+            2 => Ok(Alphabet::Protein),
+            _ => Err(Error::InvalidSequence(format!("unknown alphabet code {c}"))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Alphabet::Unknown => "unknown",
+            Alphabet::Nucleotide => "nucleotide",
+            Alphabet::Protein => "protein",
+        }
+    }
+}
+
+/// The alignment kind for a query and target alphabet.
+pub fn pair_kind(query: Alphabet, target: Alphabet) -> PairKind {
+    match (query, target) {
+        (Alphabet::Nucleotide, Alphabet::Protein) => PairKind::NucleotideProtein,
+        (Alphabet::Protein, Alphabet::Nucleotide) => PairKind::ProteinNucleotide,
+        _ => PairKind::Same,
+    }
+}
+
+/// What a file records about one query or target sequence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqInfo {
+    pub name: String,
+    pub alphabet: Alphabet,
+    /// Coordinates on this sequence wrap around its end (a tandem repeat unit,
+    /// a plasmid). Only meaningful for a target.
+    pub circular: bool,
+    /// Length in letters: bases for a nucleotide sequence, residues for a protein.
+    pub length: Option<u64>,
+    /// MD5 of the letters in upper case (SAM's `M5`).
+    pub md5: Option<[u8; 16]>,
+    /// The letters are stored in the file.
+    pub has_letters: bool,
+    /// The stored letters cover only some stretches of the sequence (those
+    /// seen in alignments), not the whole of it.
+    pub partial: bool,
+    /// The length was stated by the source of the alignments. When unset, a
+    /// length was counted from the sequence's letters.
+    pub length_stated: bool,
+}
+
+/// The order of a file's records, which a reader needs to find a region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    #[default]
+    Unsorted,
+    /// By query sequence (in sequence-table order), then query start.
+    Query,
+    /// By target sequence (in sequence-table order), then target start.
+    Target,
+}
+
+impl SortOrder {
+    pub fn name(self) -> &'static str {
+        match self {
+            SortOrder::Unsorted => "unsorted",
+            SortOrder::Query => "query",
+            SortOrder::Target => "target",
+        }
+    }
+}
+
+/// The outcome of rebuilding each alignment from the original sequences and
+/// comparing it with the rows the source showed, when the file was built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RowCheck {
+    /// Alignments whose rebuilt rows equal the source's.
+    pub matched: u64,
+    /// Alignments that differ only where the source shows a masked letter.
+    pub masked: u64,
+    pub differed: u64,
+    /// Alignments not compared because a sequence was not supplied.
+    pub no_sequence: u64,
+}
+
+const TAG_INT: u8 = 0;
+const TAG_FLOAT: u8 = 1;
+const TAG_TEXT: u8 = 2;
+
+fn tag_type(v: &TagValue) -> u8 {
+    match v {
+        TagValue::Int(_) => TAG_INT,
+        TagValue::Float(_) => TAG_FLOAT,
+        TagValue::Text(_) => TAG_TEXT,
+    }
+}
+
+/// Writer settings.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub compression: Compression,
+    pub block_records: u32,
+    /// Check each record's gap list against its coordinates before writing.
+    pub check_spans: bool,
+    /// Let the writer store leading fields as differences where that is smaller.
+    pub delta: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            compression: if cfg!(feature = "zstd") {
+                Compression::Zstd(3)
+            } else {
+                Compression::None
+            },
+            block_records: DEFAULT_BLOCK_RECORDS,
+            check_spans: true,
+            delta: true,
+        }
+    }
+}
+
+struct Entry {
+    info: SeqInfo,
+    letters: Option<Vec<u8>>,
+    used: bool,
+}
+
+#[derive(Default)]
+struct Side {
+    index: HashMap<String, usize>,
+    entries: Vec<Entry>,
+}
+
+impl Side {
+    fn intern(&mut self, name: &str) -> usize {
+        if let Some(&i) = self.index.get(name) {
+            return i;
+        }
+        let i = self.entries.len();
+        self.index.insert(name.to_string(), i);
+        self.entries.push(Entry {
+            info: SeqInfo {
+                name: name.to_string(),
+                ..SeqInfo::default()
+            },
+            letters: None,
+            used: false,
+        });
+        i
+    }
+}
+
+struct BlockIndex {
+    offset: u64,
+    n_records: u64,
+    /// For the query side and the target side.
+    keys: [BlockKey; 2],
+}
+
+/// What a block index entry says about the side a file is sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlockKey {
+    /// Sequence index and start of the block's first record.
+    pub first_idx: u64,
+    pub first_start: u64,
+    /// Sequence index of the block's last record.
+    pub last_idx: u64,
+    /// The largest end among all records on that sequence up to the end of
+    /// this block. No later record on it that starts before `reach` is missed
+    /// by skipping to this block.
+    pub reach: u64,
+}
+
+/// Whether records have arrived in order on one side, and how far they reach.
+#[derive(Clone, Copy)]
+struct Track {
+    sorted: bool,
+    idx: u64,
+    start: u64,
+    reach: u64,
+}
+
+/// Writes a version 1 file. [`Writer::finish`] must be called.
+pub struct Writer<W: Write> {
+    sink: W,
+    written: u64,
+    options: Options,
+    sides: [Side; 2],
+    mats: Vec<String>,
+    mat_index: HashMap<String, u64>,
+    raw: Vec<u8>,
+    /// The current block: each record's leading fields, and the rest of each
+    /// body end to end in `rest`, with where each one stops.
+    lead: Vec<[u64; 4]>,
+    rest: Vec<u8>,
+    rest_ends: Vec<usize>,
+    blocks: Vec<BlockIndex>,
+    meta: Vec<(String, String)>,
+    scratch: Vec<u8>,
+    tracks: [Track; 2],
+    tags: Vec<(String, u8)>,
+    tag_index: HashMap<String, usize>,
+    files: [Option<String>; 2],
+    row_check: Option<RowCheck>,
+}
+
+impl Writer<BufWriter<File>> {
+    pub fn create(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        Writer::new(BufWriter::new(File::create(path)?), options)
+    }
+}
+
+impl<W: Write> Writer<W> {
+    pub fn new(sink: W, options: Options) -> Result<Self> {
+        if let Compression::Zstd(_) = options.compression {
+            if !cfg!(feature = "zstd") {
+                return Err(Error::UnsupportedCodec { codec: CODEC_ZSTD });
+            }
+        }
+        if options.block_records == 0 {
+            return Err(Error::InvalidRecord("block_records must be at least 1".into()));
+        }
+        let mut w = Writer {
+            sink,
+            written: 0,
+            options,
+            sides: [Side::default(), Side::default()],
+            mats: Vec::new(),
+            mat_index: HashMap::new(),
+            raw: Vec::new(),
+            lead: Vec::new(),
+            rest: Vec::new(),
+            rest_ends: Vec::new(),
+            blocks: Vec::new(),
+            meta: Vec::new(),
+            scratch: Vec::new(),
+            tracks: [Track { sorted: true, idx: 0, start: 0, reach: 0 }; 2],
+            tags: Vec::new(),
+            tag_index: HashMap::new(),
+            files: [None, None],
+            row_check: None,
+        };
+        w.put(MAGIC)?;
+        w.put(&[VERSION, 0])?;
+        Ok(w)
+    }
+
+    fn put(&mut self, b: &[u8]) -> Result<()> {
+        self.sink.write_all(b)?;
+        self.written += b.len() as u64;
+        Ok(())
+    }
+
+    /// Add a key and value to the file's metadata (program, parameters, ...).
+    pub fn set_meta(&mut self, key: &str, value: &str) {
+        match self.meta.iter_mut().find(|(k, _)| k == key) {
+            Some(kv) => kv.1 = value.to_string(),
+            None => self.meta.push((key.to_string(), value.to_string())),
+        }
+    }
+
+    /// Record the name of the file the query sequences came from.
+    pub fn set_query_file(&mut self, name: &str) {
+        self.files[0] = Some(name.to_string());
+    }
+
+    /// Record the name of the file the target sequences came from.
+    pub fn set_target_file(&mut self, name: &str) {
+        self.files[1] = Some(name.to_string());
+    }
+
+    /// Record that the alignments were checked against the original
+    /// sequences, and how that came out.
+    pub fn set_row_check(&mut self, check: RowCheck) {
+        self.row_check = Some(check);
+    }
+
+    /// State the alphabet and, if known, the length of a query sequence.
+    ///
+    /// The alphabet decides how a record's gap list is read, so it must be
+    /// given before the first record that uses the sequence.
+    pub fn describe_query(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        length: Option<u64>,
+    ) -> Result<()> {
+        self.describe(0, name, alphabet, length)
+    }
+
+    /// As [`Writer::describe_query`], for a target sequence.
+    pub fn describe_target(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        length: Option<u64>,
+    ) -> Result<()> {
+        self.describe(1, name, alphabet, length)
+    }
+
+    fn describe(
+        &mut self,
+        which: usize,
+        name: &str,
+        alphabet: Alphabet,
+        length: Option<u64>,
+    ) -> Result<()> {
+        let i = self.sides[which].intern(name);
+        let e = &mut self.sides[which].entries[i];
+        if alphabet != Alphabet::Unknown && alphabet != e.info.alphabet {
+            if e.used {
+                return Err(Error::SequenceNotAccepted(format!(
+                    "the alphabet of {name} was given after a record had used it"
+                )));
+            }
+            e.info.alphabet = alphabet;
+        }
+        if let Some(n) = length {
+            if e.info.length.is_some_and(|old| old != n) {
+                return Err(Error::SequenceNotAccepted(format!(
+                    "{name} was given two lengths ({} and {n})",
+                    e.info.length.unwrap()
+                )));
+            }
+            if e.info.length.is_none() {
+                e.info.length = Some(n);
+                e.info.length_stated = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the length and MD5 of a query sequence from its letters, and
+    /// store the letters in the file if `embed` is set.
+    pub fn add_query_sequence(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        letters: &[u8],
+        embed: bool,
+    ) -> Result<()> {
+        self.add_sequence(0, name, alphabet, letters, embed)
+    }
+
+    /// As [`Writer::add_query_sequence`], for a target sequence.
+    pub fn add_target_sequence(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        letters: &[u8],
+        embed: bool,
+    ) -> Result<()> {
+        self.add_sequence(1, name, alphabet, letters, embed)
+    }
+
+    fn add_sequence(
+        &mut self,
+        which: usize,
+        name: &str,
+        alphabet: Alphabet,
+        letters: &[u8],
+        embed: bool,
+    ) -> Result<()> {
+        if alphabet == Alphabet::Unknown {
+            return Err(Error::SequenceNotAccepted(format!(
+                "{name}: letters need an alphabet"
+            )));
+        }
+        self.describe(which, name, alphabet, Some(letters.len() as u64))?;
+        let stored = if !embed {
+            None
+        } else if alphabet == Alphabet::Nucleotide {
+            Some(encode_sequence(letters).map_err(|e| match e {
+                Error::InvalidSequence(m) => Error::InvalidSequence(format!("{name}: {m}")),
+                other => other,
+            })?)
+        } else {
+            if let Some(b) = letters.iter().find(|b| !b.is_ascii_alphabetic() && **b != b'*') {
+                return Err(Error::InvalidSequence(format!(
+                    "{name}: byte {b:#04x} is not a residue letter"
+                )));
+            }
+            Some(letters.to_vec())
+        };
+        let i = self.sides[which].intern(name);
+        let e = &mut self.sides[which].entries[i];
+        e.info.md5 = Some(sequence_md5(letters));
+        e.info.length_stated = false;
+        if stored.is_some() {
+            e.info.has_letters = true;
+            e.info.partial = false;
+            e.letters = stored;
+        }
+        Ok(())
+    }
+
+    /// Store stretches of a query sequence whose whole is not available, such
+    /// as the letters shown in alignment rows.
+    ///
+    /// Each fragment is a 1-based start and the letters from there on the
+    /// forward strand. Fragments must be in order and must not overlap. No
+    /// length or MD5 is recorded.
+    pub fn add_query_fragments(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        fragments: &[(u64, &[u8])],
+    ) -> Result<()> {
+        self.add_fragments(0, name, alphabet, fragments)
+    }
+
+    /// As [`Writer::add_query_fragments`], for a target sequence.
+    pub fn add_target_fragments(
+        &mut self,
+        name: &str,
+        alphabet: Alphabet,
+        fragments: &[(u64, &[u8])],
+    ) -> Result<()> {
+        self.add_fragments(1, name, alphabet, fragments)
+    }
+
+    fn add_fragments(
+        &mut self,
+        which: usize,
+        name: &str,
+        alphabet: Alphabet,
+        fragments: &[(u64, &[u8])],
+    ) -> Result<()> {
+        let refuse = |m: String| Err(Error::SequenceNotAccepted(format!("{name}: {m}")));
+        if alphabet == Alphabet::Unknown {
+            return refuse("letters need an alphabet".into());
+        }
+        self.describe(which, name, alphabet, None)?;
+        let i = self.sides[which].intern(name);
+        if self.sides[which].entries[i].letters.is_some() {
+            return refuse("letters are already stored".into());
+        }
+        // Touching fragments become one interval.
+        let mut intervals: Vec<(u64, u64)> = Vec::new();
+        let mut all = Vec::new();
+        let mut end = 0u64; // 0-based end of the previous fragment
+        for &(start, letters) in fragments {
+            if letters.is_empty() {
+                continue;
+            }
+            if start == 0 || start - 1 < end {
+                return refuse(format!("fragment at {start} is out of order or overlaps"));
+            }
+            match intervals.last_mut() {
+                Some(last) if start - 1 == end && !all.is_empty() => last.1 += letters.len() as u64,
+                _ => intervals.push((start - 1, letters.len() as u64)),
+            }
+            end = start - 1 + letters.len() as u64;
+            all.extend_from_slice(letters);
+        }
+        if intervals.is_empty() {
+            return Ok(());
+        }
+        if self.sides[which].entries[i].info.length.is_some_and(|n| end > n) {
+            return refuse(format!("a fragment ends at {end}, past the sequence's length"));
+        }
+        let mut blob = Vec::new();
+        put_uleb(intervals.len() as u64, &mut blob);
+        let mut prev_end = 0;
+        for &(at, n) in &intervals {
+            put_uleb(at - prev_end, &mut blob);
+            put_uleb(n, &mut blob);
+            prev_end = at + n;
+        }
+        if alphabet == Alphabet::Nucleotide {
+            blob.extend(encode_sequence(&all).map_err(|e| match e {
+                Error::InvalidSequence(m) => Error::InvalidSequence(format!("{name}: {m}")),
+                other => other,
+            })?);
+        } else {
+            if let Some(b) = all.iter().find(|b| !b.is_ascii_alphabetic() && **b != b'*') {
+                return Err(Error::InvalidSequence(format!(
+                    "{name}: byte {b:#04x} is not a residue letter"
+                )));
+            }
+            blob.extend_from_slice(&all);
+        }
+        let e = &mut self.sides[which].entries[i];
+        e.info.has_letters = true;
+        e.info.partial = true;
+        e.letters = Some(blob);
+        Ok(())
+    }
+
+    pub fn write_record(&mut self, r: &Record) -> Result<()> {
+        let cigar = r
+            .cigar
+            .as_ref()
+            .ok_or_else(|| Error::InvalidRecord("record has no cigar".into()))?;
+        r.validate_coords()?;
+        let qi = self.sides[0].intern(&r.query_id);
+        let ti = self.sides[1].intern(&r.target_id);
+        let q_alphabet = self.sides[0].entries[qi].info.alphabet;
+        let t_alphabet = self.sides[1].entries[ti].info.alphabet;
+        if self.options.check_spans {
+            let (qu, tu) = pair_kind(q_alphabet, t_alphabet).units();
+            let (q_need, t_need) = cigar.ungapped_span_lengths();
+            if q_need != r.query_len() * qu || t_need != r.target_len() * tu {
+                return Err(Error::SpanMismatch(format!(
+                    "gap list spans query={q_need} target={t_need} but the record spans \
+                     query={} target={} (in gap-list units) on {}:{}-{} / {}:{}-{}",
+                    r.query_len() * qu,
+                    r.target_len() * tu,
+                    r.query_id,
+                    r.query_start,
+                    r.query_end,
+                    r.target_id,
+                    r.target_start,
+                    r.target_end
+                )));
+            }
+        }
+        self.sides[0].entries[qi].used = true;
+        let t = &mut self.sides[1].entries[ti];
+        t.used = true;
+        if r.target_circular {
+            t.info.circular = true;
+        }
+        let mat = r.scoring_system.as_deref().unwrap_or(UNKNOWN_SCORING_SYSTEM);
+        let midx = match self.mat_index.get(mat) {
+            Some(&i) => i,
+            None => {
+                let i = self.mats.len() as u64;
+                self.mat_index.insert(mat.to_string(), i);
+                self.mats.push(mat.to_string());
+                i
+            }
+        };
+
+        // The leading fields are encoded when the block is complete.
+        let mut body = std::mem::take(&mut self.rest);
+        put_uleb(r.query_len(), &mut body);
+        put_uleb(r.target_len(), &mut body);
+        put_uleb(midx, &mut body);
+
+        // A whole-number score that a float32 holds exactly is written as a varint.
+        let int_score = r
+            .score
+            .filter(|s| s.fract() == 0.0 && s.abs() < 16_777_216.0)
+            .map(|s| s as i64);
+        let mut fl = 0u64;
+        if r.orient_c {
+            fl |= flags::ORIENT_C;
+        }
+        if r.score.is_some() {
+            fl |= flags::HAS_SCORE;
+        }
+        if int_score.is_some() {
+            fl |= flags::SCORE_INT;
+        }
+        if r.evalue.is_some() {
+            fl |= flags::HAS_EVAL;
+        }
+        if r.div_pm.is_some() {
+            fl |= flags::HAS_DIV;
+        }
+        if r.bit_score.is_some() {
+            fl |= flags::HAS_BITSCORE;
+        }
+        if !r.tags.is_empty() {
+            fl |= flags::HAS_TAGS;
+        }
+        put_uleb(fl, &mut body);
+        match (int_score, r.score) {
+            (Some(i), _) => put_uleb(zigzag(i), &mut body),
+            (None, Some(s)) => body.extend_from_slice(&s.to_le_bytes()),
+            (None, None) => {}
+        }
+        if let Some(v) = r.evalue {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(v) = r.div_pm {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(v) = r.bit_score {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        if !r.tags.is_empty() {
+            put_uleb(r.tags.len() as u64, &mut body);
+            for (name, value) in &r.tags {
+                let kind = tag_type(value);
+                let i = match self.tag_index.get(name) {
+                    Some(&i) => i,
+                    None => {
+                        self.tag_index.insert(name.clone(), self.tags.len());
+                        self.tags.push((name.clone(), kind));
+                        self.tags.len() - 1
+                    }
+                };
+                if self.tags[i].1 != kind {
+                    self.rest = body;
+                    self.rest.truncate(self.rest_ends.last().copied().unwrap_or(0));
+                    return Err(Error::InvalidRecord(format!(
+                        "tag {name} was given values of two types"
+                    )));
+                }
+                put_uleb(i as u64, &mut body);
+                match value {
+                    TagValue::Int(v) => put_uleb(zigzag(*v), &mut body),
+                    TagValue::Float(v) => body.extend_from_slice(&v.to_le_bytes()),
+                    TagValue::Text(v) => {
+                        put_uleb(v.len() as u64, &mut body);
+                        body.extend_from_slice(v.as_bytes());
+                    }
+                }
+            }
+        }
+        cigar.encode(&mut body);
+
+        let first = self.lead.is_empty() && self.blocks.is_empty();
+        for (t, (idx, start, end)) in self.tracks.iter_mut().zip([
+            (qi as u64, r.query_start, r.query_end),
+            (ti as u64, r.target_start, r.target_end),
+        ]) {
+            if !first && (idx, start) < (t.idx, t.start) {
+                t.sorted = false;
+            }
+            t.reach = if !first && idx == t.idx { t.reach.max(end) } else { end };
+            (t.idx, t.start) = (idx, start);
+        }
+
+        self.rest = body;
+        self.rest_ends.push(self.rest.len());
+        self.lead.push([qi as u64, r.query_start, ti as u64, r.target_start]);
+        if self.lead.len() >= self.options.block_records as usize {
+            self.flush_block()?;
+        }
+        Ok(())
+    }
+
+    pub fn write_records<'r, I: IntoIterator<Item = &'r Record>>(
+        &mut self,
+        records: I,
+    ) -> Result<()> {
+        for r in records {
+            self.write_record(r)?;
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        if self.lead.is_empty() {
+            return Ok(());
+        }
+        // For each leading field, the bytes it takes as it is and as differences.
+        let (mut plain, mut diff) = ([0u64; 4], [0u64; 4]);
+        let mut prev = Lead::default();
+        for f in &self.lead {
+            let bases = prev.bases(f[0], f[2]);
+            for i in 0..4 {
+                plain[i] += uleb_len(f[i]);
+                diff[i] += uleb_len(zigzag(f[i].wrapping_sub(bases[i]) as i64));
+            }
+            prev = Lead { qidx: f[0], q_start: f[1], tidx: f[2], t_start: f[3] };
+        }
+        let mut mask = 0u8;
+        for i in 0..4 {
+            if self.options.delta && diff[i] < plain[i] {
+                mask |= 1 << i;
+            }
+        }
+        let mut raw = std::mem::take(&mut self.raw);
+        let mut head = std::mem::take(&mut self.scratch);
+        let mut prev = Lead::default();
+        let mut rest_start = 0;
+        for (f, &rest_end) in self.lead.iter().zip(&self.rest_ends) {
+            head.clear();
+            let bases = prev.bases(f[0], f[2]);
+            for i in 0..4 {
+                if mask & (1 << i) != 0 {
+                    put_uleb(zigzag(f[i].wrapping_sub(bases[i]) as i64), &mut head);
+                } else {
+                    put_uleb(f[i], &mut head);
+                }
+            }
+            put_uleb((head.len() + rest_end - rest_start) as u64, &mut raw);
+            raw.extend_from_slice(&head);
+            raw.extend_from_slice(&self.rest[rest_start..rest_end]);
+            rest_start = rest_end;
+            prev = Lead { qidx: f[0], q_start: f[1], tidx: f[2], t_start: f[3] };
+        }
+        self.scratch = head;
+        let n_records = self.lead.len() as u64;
+        let first = self.lead[0];
+        self.lead.clear();
+        self.rest.clear();
+        self.rest_ends.clear();
+        let packed = match self.options.compression {
+            Compression::None => None,
+            Compression::Zstd(level) => Some(compress(&raw, level)?),
+        };
+        // A block that does not shrink is stored as it is.
+        let (codec, payload) = match &packed {
+            Some(p) if p.len() < raw.len() => (CODEC_ZSTD, p.as_slice()),
+            _ => (CODEC_NONE, raw.as_slice()),
+        };
+        let key = |side: usize| BlockKey {
+            first_idx: first[2 * side],
+            first_start: first[2 * side + 1],
+            last_idx: self.tracks[side].idx,
+            reach: self.tracks[side].reach,
+        };
+        self.blocks.push(BlockIndex {
+            offset: self.written,
+            n_records,
+            keys: [key(0), key(1)],
+        });
+        let mut head = vec![codec, mask];
+        put_uleb(n_records, &mut head);
+        put_uleb(raw.len() as u64, &mut head);
+        put_uleb(payload.len() as u64, &mut head);
+        let crc = crc32(&[&head, payload]);
+        self.put(&head)?;
+        self.put(payload)?;
+        self.put(&crc.to_le_bytes())?;
+        self.raw = raw;
+        self.raw.clear();
+        Ok(())
+    }
+
+    /// Write the last block, the tail and the footer, and return the sink.
+    #[allow(clippy::needless_range_loop)]
+    pub fn finish(mut self) -> Result<W> {
+        self.flush_block()?;
+        // Stored letters go between the blocks and the tail, as they are, so
+        // a span can be fetched without unpacking anything else.
+        let mut placed: [Vec<Option<(u64, u64)>>; 2] = [Vec::new(), Vec::new()];
+        for which in 0..2 {
+            let entries = std::mem::take(&mut self.sides[which].entries);
+            for e in &entries {
+                placed[which].push(match &e.letters {
+                    Some(l) => {
+                        let at = self.written;
+                        self.put(l)?;
+                        Some((at, l.len() as u64))
+                    }
+                    None => None,
+                });
+            }
+            self.sides[which].entries = entries;
+        }
+
+        let tail_start = self.written;
+        let mut buf = Vec::new();
+        let string = |s: &str, buf: &mut Vec<u8>| {
+            put_uleb(s.len() as u64, buf);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        put_uleb(self.mats.len() as u64, &mut buf);
+        for m in &self.mats {
+            string(m, &mut buf);
+        }
+        for which in 0..2 {
+            put_uleb(self.sides[which].entries.len() as u64, &mut buf);
+            for (e, place) in self.sides[which].entries.iter().zip(&placed[which]) {
+                string(&e.info.name, &mut buf);
+                // Stored letters identify the sequence themselves, so a digest
+                // is written only for a sequence that is not stored.
+                let md5 = e.info.md5.filter(|_| place.is_none() || e.info.partial);
+                let mut k = e.info.alphabet.code();
+                if e.info.circular {
+                    k |= kind::CIRCULAR;
+                }
+                if e.info.length.is_some() {
+                    k |= kind::HAS_LENGTH;
+                }
+                if md5.is_some() {
+                    k |= kind::HAS_MD5;
+                }
+                if place.is_some() {
+                    k |= kind::HAS_LETTERS;
+                    if e.info.partial {
+                        k |= kind::PARTIAL;
+                    }
+                }
+                if e.info.length.is_some() && e.info.length_stated {
+                    k |= kind::LENGTH_STATED;
+                }
+                buf.push(k);
+                if let Some(n) = e.info.length {
+                    put_uleb(n, &mut buf);
+                }
+                if let Some(d) = &md5 {
+                    buf.extend_from_slice(d);
+                }
+                if let Some((at, n)) = place {
+                    put_uleb(*at, &mut buf);
+                    put_uleb(*n, &mut buf);
+                }
+            }
+        }
+        // The order the records arrived in, checked as they came. A file in
+        // both orders is called sorted by query.
+        let sort = match (self.blocks.is_empty(), self.tracks[0].sorted, self.tracks[1].sorted) {
+            (true, ..) | (_, false, false) => SortOrder::Unsorted,
+            (_, true, _) => SortOrder::Query,
+            _ => SortOrder::Target,
+        };
+        buf.push(sort as u8);
+        put_uleb(self.blocks.len() as u64, &mut buf);
+        for b in &self.blocks {
+            put_uleb(b.offset, &mut buf);
+            put_uleb(b.n_records, &mut buf);
+            if sort != SortOrder::Unsorted {
+                let k = &b.keys[sort as usize - 1];
+                put_uleb(k.first_idx, &mut buf);
+                put_uleb(k.first_start, &mut buf);
+                put_uleb(k.last_idx, &mut buf);
+                put_uleb(k.reach, &mut buf);
+            }
+        }
+        put_uleb(self.tags.len() as u64, &mut buf);
+        for (name, kind) in &self.tags {
+            string(name, &mut buf);
+            buf.push(*kind);
+        }
+        let mut origin = 0u8;
+        for (bit, present) in [self.files[0].is_some(), self.files[1].is_some(), self.row_check.is_some()]
+            .into_iter()
+            .enumerate()
+        {
+            origin |= u8::from(present) << bit;
+        }
+        buf.push(origin);
+        for f in self.files.iter().flatten() {
+            string(f, &mut buf);
+        }
+        if let Some(c) = &self.row_check {
+            for n in [c.matched, c.masked, c.differed, c.no_sequence] {
+                put_uleb(n, &mut buf);
+            }
+        }
+        put_uleb(self.meta.len() as u64, &mut buf);
+        for (k, v) in &self.meta {
+            string(k, &mut buf);
+            string(v, &mut buf);
+        }
+        // The tail is one unit, compressed like a block.
+        let packed = match self.options.compression {
+            Compression::None => None,
+            Compression::Zstd(level) => Some(compress(&buf, level)?),
+        };
+        let (codec, payload) = match &packed {
+            Some(p) if p.len() < buf.len() => (CODEC_ZSTD, p.as_slice()),
+            _ => (CODEC_NONE, buf.as_slice()),
+        };
+        let mut head = vec![codec];
+        put_uleb(buf.len() as u64, &mut head);
+        put_uleb(payload.len() as u64, &mut head);
+        let crc = crc32(&[&head, payload]);
+        self.put(&head)?;
+        self.put(payload)?;
+        self.put(&crc.to_le_bytes())?;
+        self.put(&tail_start.to_le_bytes())?;
+        self.put(MAGIC)?;
+        self.sink.flush()?;
+        Ok(self.sink)
+    }
+}
+
+#[cfg(feature = "zstd")]
+fn compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
+    zstd::bulk::compress(raw, level).map_err(|e| Error::BadBlock(format!("zstd: {e}")))
+}
+
+#[cfg(not(feature = "zstd"))]
+fn compress(_raw: &[u8], _level: i32) -> Result<Vec<u8>> {
+    Err(Error::UnsupportedCodec { codec: CODEC_ZSTD })
+}
+
+#[cfg(feature = "zstd")]
+fn decompress(stored: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+    zstd::bulk::decompress(stored, raw_len).map_err(|e| Error::BadBlock(format!("zstd: {e}")))
+}
+
+#[cfg(not(feature = "zstd"))]
+fn decompress(_stored: &[u8], _raw_len: usize) -> Result<Vec<u8>> {
+    Err(Error::UnsupportedCodec { codec: CODEC_ZSTD })
+}
+
+/// Where one block lies and what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    pub offset: u64,
+    pub n_records: u64,
+    /// Number of the block's first record, counting from 0.
+    pub first_record: u64,
+    /// Present when the file is sorted; it describes the sorted side.
+    pub key: Option<BlockKey>,
+}
+
+struct Stored {
+    info: SeqInfo,
+    letters: Option<(usize, usize)>,
+}
+
+/// Reads a version 1 file held in memory.
+pub struct Reader {
+    data: Vec<u8>,
+    tail_start: usize,
+    tail_raw_len: usize,
+    letters_bytes: u64,
+    mats: Vec<String>,
+    sides: [Vec<Stored>; 2],
+    names: [HashMap<String, usize>; 2],
+    blocks: Vec<Block>,
+    n_records: u64,
+    meta: Vec<(String, String)>,
+    sort: SortOrder,
+    tags: Vec<(String, u8)>,
+    files: [Option<String>; 2],
+    row_check: Option<RowCheck>,
+}
+
+fn read_string(c: &mut Cursor<'_>, what: &'static str) -> Result<String> {
+    let n = c.uleb(what)?;
+    if n > c.remaining() as u64 {
+        return Err(Error::Truncated { what });
+    }
+    let bytes = c.take(n as usize, what)?;
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| Error::InvalidUtf8 { table: what })
+}
+
+impl Reader {
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Reader> {
+        Reader::from_vec(std::fs::read(path)?)
+    }
+
+    pub fn from_vec(data: Vec<u8>) -> Result<Reader> {
+        let len = data.len();
+        if len < HEADER_LEN + FOOTER_LEN {
+            return Err(Error::TooShort { len });
+        }
+        if !data.starts_with(MAGIC) || &data[len - MAGIC.len()..] != MAGIC {
+            return Err(Error::BadMagic);
+        }
+        let version = data[MAGIC.len()];
+        if version != VERSION {
+            return Err(Error::UnsupportedVersion {
+                found: version,
+                supported: VERSION,
+            });
+        }
+        if data[MAGIC.len() + 1] != 0 {
+            return Err(Error::BadBlock("the header's reserved byte is not 0".into()));
+        }
+        let off = len - FOOTER_LEN;
+        let tail_start = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+        if tail_start < HEADER_LEN as u64 || tail_start > off as u64 {
+            return Err(Error::BadTablesStart {
+                tables_start: tail_start,
+                len,
+            });
+        }
+        let tail_start = tail_start as usize;
+        // The tail is stored like a block: a codec, two lengths, the bytes.
+        let mut outer = Cursor::new(&data, tail_start, off);
+        let codec = outer.u8("tail codec")?;
+        let raw_len = outer.uleb("tail raw length")?;
+        let stored_len = outer.uleb("tail stored length")?;
+        if raw_len > MAX_BLOCK_BYTES || stored_len.checked_add(4) != Some(outer.remaining() as u64) {
+            return Err(Error::BadBlock(format!(
+                "the tail has an impossible size (raw {raw_len}, stored {stored_len})"
+            )));
+        }
+        let stored = outer.take(stored_len as usize, "tail bytes")?;
+        let covered = &data[tail_start..outer.pos()];
+        let crc = u32::from_le_bytes(outer.take(4, "tail checksum")?.try_into().unwrap());
+        if crc != crc32(&[covered]) {
+            return Err(Error::BadBlock("the tail does not match its checksum".into()));
+        }
+        let tail = match codec {
+            CODEC_NONE => stored.to_vec(),
+            CODEC_ZSTD => decompress(stored, raw_len as usize)?,
+            other => return Err(Error::UnsupportedCodec { codec: other }),
+        };
+        if tail.len() as u64 != raw_len {
+            return Err(Error::BadBlock("the tail did not decode to its stated size".into()));
+        }
+        let mut c = Cursor::new(&tail, 0, tail.len());
+        let mut letters_bytes = 0u64;
+
+        let count = |c: &mut Cursor<'_>, what: &'static str| -> Result<usize> {
+            let n = c.uleb(what)?;
+            // Every entry takes at least one byte.
+            if n > c.remaining() as u64 {
+                return Err(Error::Truncated { what });
+            }
+            Ok(n as usize)
+        };
+        let n = count(&mut c, "mats count")?;
+        let mut mats = Vec::with_capacity(n);
+        for _ in 0..n {
+            mats.push(read_string(&mut c, "mats")?);
+        }
+
+        let mut sides: [Vec<Stored>; 2] = [Vec::new(), Vec::new()];
+        let mut names: [HashMap<String, usize>; 2] = [HashMap::new(), HashMap::new()];
+        for which in 0..2 {
+            let n = count(&mut c, "sequence table count")?;
+            for i in 0..n {
+                let name = read_string(&mut c, "sequence name")?;
+                let k = c.u8("sequence kind")?;
+                let length = if k & kind::HAS_LENGTH != 0 {
+                    Some(c.uleb("sequence length")?)
+                } else {
+                    None
+                };
+                let md5 = if k & kind::HAS_MD5 != 0 {
+                    Some(c.take(16, "sequence md5")?.try_into().unwrap())
+                } else {
+                    None
+                };
+                let letters = if k & kind::HAS_LETTERS != 0 {
+                    let at = c.uleb("sequence letters offset")?;
+                    let n = c.uleb("sequence letters length")?;
+                    if at < HEADER_LEN as u64 || at.checked_add(n).is_none_or(|e| e > tail_start as u64) {
+                        return Err(Error::InvalidSequence(format!(
+                            "{name}: stored letters lie outside the file's data area"
+                        )));
+                    }
+                    letters_bytes += n;
+                    Some((at as usize, n as usize))
+                } else {
+                    None
+                };
+                names[which].insert(name.clone(), i);
+                sides[which].push(Stored {
+                    info: SeqInfo {
+                        name,
+                        alphabet: Alphabet::from_code(k & kind::ALPHABET)?,
+                        circular: k & kind::CIRCULAR != 0,
+                        length,
+                        md5,
+                        has_letters: letters.is_some(),
+                        partial: letters.is_some() && k & kind::PARTIAL != 0,
+                        length_stated: length.is_some() && k & kind::LENGTH_STATED != 0,
+                    },
+                    letters,
+                });
+            }
+        }
+
+        let sort = match c.u8("sort order")? {
+            0 => SortOrder::Unsorted,
+            1 => SortOrder::Query,
+            2 => SortOrder::Target,
+            other => return Err(Error::BadBlock(format!("unknown sort order {other}"))),
+        };
+        let n = count(&mut c, "block index count")?;
+        let mut blocks = Vec::with_capacity(n);
+        let mut n_records = 0u64;
+        for _ in 0..n {
+            let b = Block {
+                offset: c.uleb("block offset")?,
+                n_records: c.uleb("block record count")?,
+                first_record: n_records,
+                key: if sort == SortOrder::Unsorted {
+                    None
+                } else {
+                    Some(BlockKey {
+                        first_idx: c.uleb("block first index")?,
+                        first_start: c.uleb("block first start")?,
+                        last_idx: c.uleb("block last index")?,
+                        reach: c.uleb("block reach")?,
+                    })
+                },
+            };
+            if b.offset < HEADER_LEN as u64 || b.offset >= tail_start as u64 {
+                // (stored letters lie between the last block and the tail)
+                return Err(Error::BadBlock(format!(
+                    "block offset {} is outside the block area",
+                    b.offset
+                )));
+            }
+            n_records = n_records
+                .checked_add(b.n_records)
+                .ok_or_else(|| Error::BadBlock("record count overflows".into()))?;
+            blocks.push(b);
+        }
+        let n = count(&mut c, "tag count")?;
+        let mut tags = Vec::with_capacity(n);
+        for _ in 0..n {
+            let name = read_string(&mut c, "tag name")?;
+            let kind = c.u8("tag type")?;
+            if kind > TAG_TEXT {
+                return Err(Error::InvalidRecord(format!("tag {name} has unknown type {kind}")));
+            }
+            tags.push((name, kind));
+        }
+        let origin = c.u8("origin flags")?;
+        if origin & !0x07 != 0 {
+            return Err(Error::BadBlock(format!("unknown origin bits {origin:#04x}")));
+        }
+        let mut files = [None, None];
+        for (bit, f) in files.iter_mut().enumerate() {
+            if origin & (1 << bit) != 0 {
+                *f = Some(read_string(&mut c, "sequence file name")?);
+            }
+        }
+        let row_check = if origin & 0x04 != 0 {
+            Some(RowCheck {
+                matched: c.uleb("row check")?,
+                masked: c.uleb("row check")?,
+                differed: c.uleb("row check")?,
+                no_sequence: c.uleb("row check")?,
+            })
+        } else {
+            None
+        };
+        let n = count(&mut c, "meta count")?;
+        let mut meta = Vec::with_capacity(n);
+        for _ in 0..n {
+            let k = read_string(&mut c, "meta key")?;
+            meta.push((k, read_string(&mut c, "meta value")?));
+        }
+
+        Ok(Reader {
+            tail_raw_len: tail.len(),
+            letters_bytes,
+            data,
+            tail_start,
+            mats,
+            sides,
+            names,
+            blocks,
+            n_records,
+            meta,
+            sort,
+            tags,
+            files,
+            row_check,
+        })
+    }
+
+    /// The order of the records, as the writer verified it.
+    pub fn sort_order(&self) -> SortOrder {
+        self.sort
+    }
+
+    /// The names and types ("int", "float", "text") of the tags records carry.
+    pub fn tag_names(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.tags.iter().map(|(n, k)| (n.as_str(), ["int", "float", "text"][*k as usize]))
+    }
+
+    /// The file the query sequences came from, if the writer recorded it.
+    pub fn query_file(&self) -> Option<&str> {
+        self.files[0].as_deref()
+    }
+
+    /// The file the target sequences came from, if the writer recorded it.
+    pub fn target_file(&self) -> Option<&str> {
+        self.files[1].as_deref()
+    }
+
+    /// The outcome of the check against the original sequences, if one was
+    /// made when the file was built.
+    pub fn row_check(&self) -> Option<RowCheck> {
+        self.row_check
+    }
+
+    /// The records that overlap `start..=end` on sequence `name` of the side
+    /// the file is sorted by. Only the blocks that can hold them are read.
+    pub fn overlapping(&self, name: &str, start: u64, end: u64) -> Result<Vec<Record>> {
+        let side = match self.sort {
+            SortOrder::Unsorted => {
+                return Err(Error::BadBlock("the file is not sorted: no region lookup".into()))
+            }
+            SortOrder::Query => 0,
+            SortOrder::Target => 1,
+        };
+        let Some(&idx) = self.names[side].get(name) else {
+            return Ok(Vec::new());
+        };
+        let idx = idx as u64;
+        let key = |b: &Block| b.key.unwrap_or_default();
+        let from = self
+            .blocks
+            .partition_point(|b| (key(b).last_idx, key(b).reach) < (idx, start));
+        let mut out = Vec::new();
+        for i in from..self.blocks.len() {
+            let k = key(&self.blocks[i]);
+            if (k.first_idx, k.first_start) > (idx, end) {
+                break;
+            }
+            for r in self.block_records(i)? {
+                let (id, a, b) = if side == 0 {
+                    (&r.query_id, r.query_start, r.query_end)
+                } else {
+                    (&r.target_id, r.target_start, r.target_end)
+                };
+                if id == name && a <= end && b >= start {
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Number of records, from the block index; no block is read.
+    pub fn record_count(&self) -> u64 {
+        self.n_records
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    pub fn meta(&self) -> &[(String, String)] {
+        &self.meta
+    }
+
+    pub fn scoring_systems(&self) -> &[String] {
+        &self.mats
+    }
+
+    pub fn queries(&self) -> impl ExactSizeIterator<Item = &SeqInfo> {
+        self.sides[0].iter().map(|s| &s.info)
+    }
+
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = &SeqInfo> {
+        self.sides[1].iter().map(|s| &s.info)
+    }
+
+    pub fn query_info(&self, name: &str) -> Option<&SeqInfo> {
+        self.names[0].get(name).map(|&i| &self.sides[0][i].info)
+    }
+
+    pub fn target_info(&self, name: &str) -> Option<&SeqInfo> {
+        self.names[1].get(name).map(|&i| &self.sides[1][i].info)
+    }
+
+    /// Bytes in the file, in its tail as stored, in its tail uncompressed,
+    /// and in stored sequence letters.
+    pub fn sizes(&self) -> (usize, usize, usize, u64) {
+        (
+            self.data.len(),
+            self.data.len() - FOOTER_LEN - self.tail_start,
+            self.tail_raw_len,
+            self.letters_bytes,
+        )
+    }
+
+    /// The codec, stored size, uncompressed size and `delta` byte of block `i`.
+    pub fn block_sizes(&self, i: usize) -> Result<(u8, u64, u64, u8)> {
+        let (codec, mask, raw_len, stored) = self.block_header(i, false)?;
+        Ok((codec, stored.len() as u64, raw_len, mask))
+    }
+
+    fn block_header(&self, i: usize, check: bool) -> Result<(u8, u8, u64, &[u8])> {
+        let b = self
+            .blocks
+            .get(i)
+            .ok_or_else(|| Error::BadBlock(format!("no block {i}")))?;
+        let mut c = Cursor::new(&self.data, b.offset as usize, self.tail_start);
+        let codec = c.u8("block codec")?;
+        let mask = c.u8("block delta byte")?;
+        if mask & !delta::KNOWN != 0 {
+            return Err(Error::BadBlock(format!(
+                "block {i} has unknown delta bits {mask:#04x}"
+            )));
+        }
+        let n = c.uleb("block record count")?;
+        let raw_len = c.uleb("block raw length")?;
+        let stored_len = c.uleb("block stored length")?;
+        if n != b.n_records {
+            return Err(Error::BadBlock(format!(
+                "block {i} holds {n} records but the index says {}",
+                b.n_records
+            )));
+        }
+        if raw_len > MAX_BLOCK_BYTES || stored_len > c.remaining() as u64 {
+            return Err(Error::BadBlock(format!(
+                "block {i} has an impossible size (raw {raw_len}, stored {stored_len})"
+            )));
+        }
+        let stored = c.take(stored_len as usize, "block bytes")?;
+        let covered = &self.data[b.offset as usize..c.pos()];
+        let crc = u32::from_le_bytes(c.take(4, "block checksum")?.try_into().unwrap());
+        if check && crc != crc32(&[covered]) {
+            return Err(Error::BadBlock(format!("block {i} does not match its checksum")));
+        }
+        Ok((codec, mask, raw_len, stored))
+    }
+
+    /// The uncompressed bytes of block `i`, and its `delta` byte.
+    fn block_raw(&self, i: usize) -> Result<(Vec<u8>, u8)> {
+        let (codec, mask, raw_len, stored) = self.block_header(i, true)?;
+        let raw = match codec {
+            CODEC_NONE => stored.to_vec(),
+            CODEC_ZSTD => decompress(stored, raw_len as usize)?,
+            other => return Err(Error::UnsupportedCodec { codec: other }),
+        };
+        if raw.len() as u64 != raw_len {
+            return Err(Error::BadBlock(format!(
+                "block {i} decoded to {} bytes, not {raw_len}",
+                raw.len()
+            )));
+        }
+        Ok((raw, mask))
+    }
+
+    /// All records of block `i`.
+    pub fn block_records(&self, i: usize) -> Result<Vec<Record>> {
+        let (raw, mask) = self.block_raw(i)?;
+        let n = self.blocks[i].n_records;
+        let mut out = Vec::with_capacity(n.min(1 << 20) as usize);
+        let mut pos = 0;
+        let mut prev = Lead::default();
+        for _ in 0..n {
+            let (r, next) = self.decode(&raw, pos, mask, &mut prev)?;
+            out.push(r);
+            pos = next;
+        }
+        if pos != raw.len() {
+            return Err(Error::BadBlock(format!(
+                "block {i} has {} bytes after its last record",
+                raw.len() - pos
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Record number `n` (from 0). Only its block is read.
+    pub fn record(&self, n: u64) -> Result<Record> {
+        if n >= self.n_records {
+            return Err(Error::BadBlock(format!(
+                "no record {n}: the file holds {}",
+                self.n_records
+            )));
+        }
+        let i = self.blocks.partition_point(|b| b.first_record + b.n_records <= n);
+        let (raw, mask) = self.block_raw(i)?;
+        let mut pos = 0;
+        let mut prev = Lead::default();
+        // Of the records before the one wanted, only the leading fields are
+        // decoded, since later records may be measured from them.
+        for _ in 0..n - self.blocks[i].first_record {
+            let (_, body_end) = read_lead(&raw, pos, mask, &mut prev)?;
+            pos = body_end;
+        }
+        Ok(self.decode(&raw, pos, mask, &mut prev)?.0)
+    }
+
+    /// Every record in file order.
+    pub fn records(&self) -> Records<'_> {
+        Records {
+            reader: self,
+            block: 0,
+            raw: Vec::new(),
+            mask: 0,
+            prev: Lead::default(),
+            pos: 0,
+            left: 0,
+            done: false,
+        }
+    }
+
+    fn decode(&self, raw: &[u8], pos: usize, mask: u8, prev: &mut Lead) -> Result<(Record, usize)> {
+        let (mut c, body_end) = read_lead(raw, pos, mask, prev)?;
+        let Lead { qidx, q_start, tidx, t_start } = *prev;
+        let q_len = c.uleb("q_len")?;
+        let t_len = c.uleb("t_len")?;
+        let midx = c.uleb("midx")?;
+        let fl = c.uleb("flags")?;
+        if fl & !flags::KNOWN != 0 {
+            return Err(Error::UnknownFlags { flags: fl });
+        }
+        let score = if fl & flags::HAS_SCORE == 0 {
+            None
+        } else if fl & flags::SCORE_INT != 0 {
+            Some(c.zigzag_uleb("score")? as f32)
+        } else {
+            Some(c.f32_le("score")?)
+        };
+        let evalue = if fl & flags::HAS_EVAL != 0 {
+            Some(c.f64_le("evalue")?)
+        } else {
+            None
+        };
+        let div_pm = if fl & flags::HAS_DIV != 0 {
+            Some(c.u16_le("divergence")?)
+        } else {
+            None
+        };
+        let bit_score = if fl & flags::HAS_BITSCORE != 0 {
+            Some(c.f32_le("bit_score")?)
+        } else {
+            None
+        };
+        let mut tags = Vec::new();
+        if fl & flags::HAS_TAGS != 0 {
+            let n = c.uleb("tag count")?;
+            if n > c.remaining() as u64 {
+                return Err(Error::Truncated { what: "tags" });
+            }
+            for _ in 0..n {
+                let i = c.uleb("tag number")?;
+                let (name, kind) = self.tags.get(i as usize).ok_or(Error::IndexOutOfRange {
+                    table: "tags",
+                    index: i,
+                    len: self.tags.len(),
+                })?;
+                let value = match *kind {
+                    TAG_INT => TagValue::Int(c.zigzag_uleb("tag value")?),
+                    TAG_FLOAT => TagValue::Float(c.f32_le("tag value")?),
+                    _ => TagValue::Text(read_string(&mut c, "tag value")?),
+                };
+                tags.push((name.clone(), value));
+            }
+        }
+        let cigar = Cigar::decode(&mut c)?;
+        if q_len == 0 || t_len == 0 || q_start == 0 || t_start == 0 {
+            return Err(Error::InvalidRecord("zero-length span or start".into()));
+        }
+        let (Some(q_end), Some(t_end)) = (q_start.checked_add(q_len - 1), t_start.checked_add(t_len - 1))
+        else {
+            return Err(Error::InvalidRecord("coordinates overflow".into()));
+        };
+        let side = |which: usize, idx: u64, table: &'static str| {
+            self.sides[which]
+                .get(idx as usize)
+                .map(|s| &s.info)
+                .ok_or(Error::IndexOutOfRange {
+                    table,
+                    index: idx,
+                    len: self.sides[which].len(),
+                })
+        };
+        let (q, t) = (side(0, qidx, "queries")?, side(1, tidx, "targets")?);
+        let rec = Record {
+            query_id: q.name.clone(),
+            target_id: t.name.clone(),
+            query_start: q_start,
+            query_end: q_end,
+            target_start: t_start,
+            target_end: t_end,
+            orient_c: fl & flags::ORIENT_C != 0,
+            target_circular: t.circular,
+            scoring_system: Some(
+                self.mats
+                    .get(midx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| UNKNOWN_SCORING_SYSTEM.to_string()),
+            ),
+            score,
+            evalue,
+            div_pm,
+            bit_score,
+            cigar: Some(cigar),
+            tags,
+        };
+        Ok((rec, body_end))
+    }
+
+    /// Whether `rec` aligns a nucleotide sequence to a protein, and which way round.
+    pub fn pair_kind(&self, rec: &Record) -> PairKind {
+        let alphabet = |info: Option<&SeqInfo>| info.map(|i| i.alphabet).unwrap_or_default();
+        pair_kind(
+            alphabet(self.query_info(&rec.query_id)),
+            alphabet(self.target_info(&rec.target_id)),
+        )
+    }
+
+    /// The query sequences this file knows, as a source of letters and lengths.
+    pub fn query_sequences(&self) -> Result<Sequences<'_>> {
+        self.sequences(0)
+    }
+
+    /// The target sequences this file knows.
+    pub fn target_sequences(&self) -> Result<Sequences<'_>> {
+        self.sequences(1)
+    }
+
+    fn sequences(&self, which: usize) -> Result<Sequences<'_>> {
+        let mut map = HashMap::with_capacity(self.sides[which].len());
+        let mut stored = 0;
+        for s in &self.sides[which] {
+            let letters = match s.letters {
+                None => Letters::None,
+                Some((at, n)) => {
+                    stored += 1;
+                    let mut bytes = &self.data[at..at + n];
+                    let named = |e| match e {
+                        Error::InvalidSequence(m) => {
+                            Error::InvalidSequence(format!("{}: {m}", s.info.name))
+                        }
+                        other => other,
+                    };
+                    let mut intervals = Vec::new();
+                    if s.info.partial {
+                        let mut c = Cursor::new(bytes, 0, bytes.len());
+                        let count = c.uleb("interval count")?;
+                        if count > c.remaining() as u64 {
+                            return Err(Error::Truncated { what: "intervals" });
+                        }
+                        let (mut end, mut held) = (0u64, 0u64);
+                        for _ in 0..count {
+                            let gap = c.uleb("interval gap")?;
+                            let len = c.uleb("interval length")?;
+                            let start = end.checked_add(gap);
+                            let stop = start.and_then(|s| s.checked_add(len));
+                            let (Some(start), Some(stop)) = (start, stop) else {
+                                return Err(named(Error::InvalidSequence("interval overflows".into())));
+                            };
+                            intervals.push(Interval { start, len, held });
+                            held += len;
+                            end = stop;
+                        }
+                        if s.info.length.is_some_and(|n| end > n) {
+                            return Err(named(Error::InvalidSequence(
+                                "stored stretches run past the sequence's length".into(),
+                            )));
+                        }
+                        bytes = &bytes[c.pos()..];
+                        let whole = if s.info.alphabet == Alphabet::Nucleotide {
+                            Whole::Nucleotide(SeqEntry::parse(bytes).map_err(named)?)
+                        } else {
+                            Whole::Bytes(bytes)
+                        };
+                        if whole.len() != held {
+                            return Err(named(Error::InvalidSequence(format!(
+                                "intervals cover {held} letters but {} are stored",
+                                whole.len()
+                            ))));
+                        }
+                        Letters::Partial(intervals, whole)
+                    } else if s.info.alphabet == Alphabet::Nucleotide {
+                        Letters::Whole(Whole::Nucleotide(SeqEntry::parse(bytes).map_err(named)?))
+                    } else {
+                        Letters::Whole(Whole::Bytes(bytes))
+                    }
+                }
+            };
+            map.insert(s.info.name.as_str(), (s.info.length, letters));
+        }
+        Ok(Sequences {
+            map,
+            stored,
+            fallback: None,
+        })
+    }
+
+    /// Rebuild the aligned rows of `rec`, whatever its alphabets.
+    ///
+    /// For a record between a nucleotide sequence and a protein the layout of
+    /// the rows is given by the third value; otherwise it is `None` and the
+    /// rows have one column per letter.
+    pub fn reconstruct<Q: SequenceSource + ?Sized, T: SequenceSource + ?Sized>(
+        &self,
+        rec: &Record,
+        query_src: &Q,
+        target_src: &T,
+    ) -> Result<(String, String, Option<RowUnit>)> {
+        match self.pair_kind(rec) {
+            PairKind::Same => {
+                let (q, t) = rec.reconstruct(query_src, target_src)?;
+                Ok((q, t, None))
+            }
+            kind => {
+                let (q, t, unit) = reconstruct_translated(rec, kind, query_src, target_src)?;
+                Ok((q, t, Some(unit)))
+            }
+        }
+    }
+}
+
+/// Read a record's length prefix and its four leading fields, updating `prev`
+/// to this record's values. Returns a cursor on the rest of the body and the
+/// offset at which the body ends.
+fn read_lead<'a>(
+    raw: &'a [u8],
+    pos: usize,
+    mask: u8,
+    prev: &mut Lead,
+) -> Result<(Cursor<'a>, usize)> {
+    let mut outer = Cursor::new(raw, pos, raw.len());
+    let reclen = outer.uleb("record length")?;
+    if reclen > outer.remaining() as u64 {
+        return Err(Error::Truncated {
+            what: "record body",
+        });
+    }
+    let body_end = outer.pos() + reclen as usize;
+    let mut c = Cursor::new(raw, outer.pos(), body_end);
+    let field = |c: &mut Cursor<'a>, bit: u8, base: u64, what: &'static str| -> Result<u64> {
+        if mask & bit == 0 {
+            c.uleb(what)
+        } else {
+            Ok(base.wrapping_add(c.zigzag_uleb(what)? as u64))
+        }
+    };
+    let qidx = field(&mut c, delta::QIDX, prev.qidx, "qidx")?;
+    let q_base = if qidx == prev.qidx { prev.q_start } else { 0 };
+    let q_start = field(&mut c, delta::Q_START, q_base, "q_start")?;
+    let tidx = field(&mut c, delta::TIDX, prev.tidx, "tidx")?;
+    let t_base = if tidx == prev.tidx { prev.t_start } else { 0 };
+    let t_start = field(&mut c, delta::T_START, t_base, "t_start")?;
+    *prev = Lead { qidx, q_start, tidx, t_start };
+    Ok((c, body_end))
+}
+
+/// Iterator over all records of a version 1 file. Yields `Err` once, then stops.
+pub struct Records<'a> {
+    reader: &'a Reader,
+    block: usize,
+    raw: Vec<u8>,
+    mask: u8,
+    prev: Lead,
+    pos: usize,
+    left: u64,
+    done: bool,
+}
+
+impl Iterator for Records<'_> {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        while self.left == 0 {
+            if self.block >= self.reader.blocks.len() {
+                self.done = true;
+                return None;
+            }
+            match self.reader.block_raw(self.block) {
+                Ok((raw, mask)) => {
+                    self.raw = raw;
+                    self.mask = mask;
+                    self.prev = Lead::default();
+                    self.pos = 0;
+                    self.left = self.reader.blocks[self.block].n_records;
+                    self.block += 1;
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+        match self.reader.decode(&self.raw, self.pos, self.mask, &mut self.prev) {
+            Ok((r, next)) => {
+                self.pos = next;
+                self.left -= 1;
+                Some(Ok(r))
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+/// Letters held end to end.
+enum Whole<'a> {
+    Nucleotide(SeqEntry<'a>),
+    Bytes(&'a [u8]),
+}
+
+impl Whole<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Whole::Nucleotide(e) => e.len(),
+            Whole::Bytes(b) => b.len() as u64,
+        }
+    }
+
+    /// `count` letters from 0-based `at`.
+    fn fetch(&self, id: &str, at: u64, count: u64) -> Result<Vec<u8>> {
+        match self {
+            Whole::Nucleotide(e) => e.fetch(at, count).map_err(|e| match e {
+                Error::SpanMismatch(m) => Error::SpanMismatch(format!("{id}: {m}")),
+                other => other,
+            }),
+            Whole::Bytes(b) => {
+                if at + count > b.len() as u64 {
+                    return Err(Error::SpanMismatch(format!(
+                        "{id}:{}-{} is past the end of the sequence ({})",
+                        at + 1,
+                        at + count,
+                        b.len()
+                    )));
+                }
+                Ok(b[at as usize..(at + count) as usize].to_vec())
+            }
+        }
+    }
+}
+
+/// One stored stretch of a partly stored sequence: where it starts (0-based),
+/// its length, and how many stored letters come before it.
+struct Interval {
+    start: u64,
+    len: u64,
+    held: u64,
+}
+
+enum Letters<'a> {
+    None,
+    Whole(Whole<'a>),
+    Partial(Vec<Interval>, Whole<'a>),
+}
+
+/// One side's sequences from a version 1 file, as a [`SequenceSource`].
+///
+/// Lengths come from the file's table when it has them. Letters come from
+/// the file when stored, otherwise from the fallback given with
+/// [`Sequences::or`].
+pub struct Sequences<'a> {
+    map: HashMap<&'a str, (Option<u64>, Letters<'a>)>,
+    stored: usize,
+    fallback: Option<&'a dyn SequenceSource>,
+}
+
+impl<'a> Sequences<'a> {
+    pub fn or(mut self, fallback: &'a dyn SequenceSource) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    /// Number of sequences whose letters are stored in the file.
+    pub fn stored(&self) -> usize {
+        self.stored
+    }
+
+    /// The stored stretches of a partly stored sequence, as 1-based closed
+    /// spans. `None` for a sequence stored whole or not at all.
+    pub fn stretches(&self, id: &str) -> Option<Vec<(u64, u64)>> {
+        match self.map.get(id) {
+            Some((_, Letters::Partial(intervals, _))) => Some(
+                intervals.iter().map(|iv| (iv.start + 1, iv.start + iv.len)).collect(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+impl SequenceSource for Sequences<'_> {
+    fn get(&self, id: &str, start: u64, end: u64, strand: Strand) -> Result<String> {
+        let letters = self.map.get(id).map(|e| &e.1).unwrap_or(&Letters::None);
+        if start == 0 || end < start {
+            return Err(Error::SpanMismatch(format!(
+                "{id}:{start}-{end} is not a 1-based closed span"
+            )));
+        }
+        let protein = |w: &Whole<'_>| matches!(w, Whole::Bytes(_)) && strand == Strand::Minus;
+        let mut out = match letters {
+            Letters::None => {
+                return match self.fallback {
+                    Some(f) => f.get(id, start, end, strand),
+                    None => Err(Error::SequenceNotStored { id: id.to_string() }),
+                }
+            }
+            Letters::Whole(w) | Letters::Partial(_, w) if protein(w) => {
+                return Err(Error::InvalidRecord(format!(
+                    "{id} is a protein and has no minus strand"
+                )));
+            }
+            Letters::Whole(w) => w.fetch(id, start - 1, end - start + 1)?,
+            Letters::Partial(intervals, w) => {
+                // The stretch that starts at or before the span must hold all of it.
+                let i = intervals.partition_point(|iv| iv.start < start);
+                match i.checked_sub(1).map(|i| &intervals[i]) {
+                    Some(iv) if end <= iv.start + iv.len => {
+                        w.fetch(id, iv.held + (start - 1 - iv.start), end - start + 1)?
+                    }
+                    _ => {
+                        return match self.fallback {
+                            Some(f) => f.get(id, start, end, strand),
+                            None => Err(Error::SpanMismatch(format!(
+                                "{id}:{start}-{end} is not inside a stored stretch of the sequence"
+                            ))),
+                        }
+                    }
+                }
+            }
+        };
+        if strand == Strand::Minus {
+            out.reverse();
+            for b in &mut out {
+                *b = complement(*b);
+            }
+        }
+        Ok(String::from_utf8(out).expect("stored letters are ASCII"))
+    }
+
+    fn sequence_len(&self, id: &str) -> Result<Option<u64>> {
+        match self.map.get(id) {
+            Some((Some(n), _)) => Ok(Some(*n)),
+            Some((None, Letters::Whole(w))) => Ok(Some(w.len())),
+            _ => match self.fallback {
+                Some(f) => f.sequence_len(id),
+                None => Ok(None),
+            },
+        }
+    }
+}

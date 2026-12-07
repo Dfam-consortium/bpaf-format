@@ -1,0 +1,6 @@
+records written: 7372893  failed: 540
+bpaf identical to first run
+caf lines   7372893
+caf         3408177053
+caf.gz      1055548336
+caf.zst19   809006152

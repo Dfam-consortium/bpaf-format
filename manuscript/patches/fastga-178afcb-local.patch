@@ -1,0 +1,55 @@
+diff --git a/ALNtoPAF.c b/ALNtoPAF.c
+index 9788bf9..814bb15 100644
+--- a/ALNtoPAF.c
++++ b/ALNtoPAF.c
+@@ -171,6 +171,7 @@ void *gen_paf(void *args)
+   for (alast = -1; beg < end; beg++)
+     { Read_Aln_Overlap(in,ovl);
+       path->tlen  = Read_Aln_Trace(in,(uint8 *) trace,NULL);
++      if (path->aepos == path->abpos) continue;   // scratch patch: skip zero-length pieces written by PAFtoALN
+       path->trace = trace;
+ 
+       acontig = ovl->aread;
+@@ -267,7 +268,9 @@ void *gen_paf(void *args)
+               bmax = path->bepos;
+             }
+ 
++          { static char ebuf[8192]; Error_Buffer = ebuf; }   // scratch patch: errors return instead of exit
+           bact = Get_Contig_Piece(gdb2,bcontig,bmin,bmax,NUMERIC,bseq);
++          if (bact == NULL) { stoa("\tRECOVERY_FAILED\n",out); continue; }
+           if (COMP(aln->flags))
+             { Complement_Seq(bact,bmax-bmin);
+               aln->bseq = bact - (aln->blen-bmax);
+@@ -275,7 +278,8 @@ void *gen_paf(void *args)
+           else
+             aln->bseq = bact - bmin; 
+ 
+-          Compute_Trace_PTS(aln,work,TSPACE,GREEDIEST,1,-1);
++          if (Compute_Trace_PTS(aln,work,TSPACE,GREEDIEST,1,-1))   // scratch patch: mark and skip instead of exit
++            { stoa("\tRECOVERY_FAILED\n",out); continue; }
+ 
+           Gap_Improver(aln,work);
+ 
+diff --git a/PAFtoALN.c b/PAFtoALN.c
+index 484a59c..8b84996 100644
+--- a/PAFtoALN.c
++++ b/PAFtoALN.c
+@@ -163,7 +163,7 @@ static void cigarPrefix(Cigar_Position *C)
+       { case 5:
+         case 4:
+         case 3:
+-          if (apos >= 0 && bpos > 0)
++          if (apos >= 0 && bpos >= 0)   // scratch patch: was bpos > 0, which drops the first run of alignments starting at b position 0
+             goto found;
+           if (apos < 0 && apos + len >= 0)
+             { len  += apos;
+@@ -563,7 +563,8 @@ void *gen_1aln(void *args)
+       index = Hash_Lookup(AHASH, fptrs[0]);
+       alen  = strtol(fptrs[1], &eptr, 10);
+       if (index < 0 || alen != SCAFF1[index].slen)
+-        { fprintf(stderr,"%s: Scaffold name %s not found in first source (offset %lld)\n", 
++        { fprintf(stderr,"DBG index %d alen %lld slen %lld\n",index,(long long)alen,index>=0?(long long)SCAFF1[index].slen:-1LL);
++          fprintf(stderr,"%s: Scaffold name %s not found in first source (offset %lld)\n", 
+                          Prog_Name,fptrs[0],(int64) (ftello(input)-linelen));
+           exit (1);
+         }

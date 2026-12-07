@@ -1,0 +1,15 @@
+== hg38.bpaf
+records 7372893 gaps 35824179 (4.86/record) gapped bases 109554022
+pair bytes 73192172 = 2.043/gap; count bytes 7373357; match0 bytes 8719614; whole list 2.492/gap, 12.11/record
+runs needing 2+ bytes 4.31%  gaps needing 2+ bytes 0.003%  zero runs 198911 (0.555%)
+BAM ops 78626216 = 314504864 bytes, 8.78/gap; SAM text 194998404 = 5.44/gap; varint op-in-low-2-bits 94176060 = 2.629/gap
+== dm6.bpaf
+records 162972 gaps 457540 (2.81/record) gapped bases 1326561
+pair bytes 948906 = 2.074/gap; count bytes 162973; match0 bytes 180377; whole list 2.824/gap, 7.93/record
+runs needing 2+ bytes 7.39%  gaps needing 2+ bytes 0.000%  zero runs 144 (0.031%)
+BAM ops 1077799 = 4311196 bytes, 9.42/gap; SAM text 2721958 = 5.95/gap; varint op-in-low-2-bits 1295645 = 2.832/gap
+== hg38.ultra.bpaf
+records 3647133 gaps 1780387 (0.49/record) gapped bases 1984045
+pair bytes 3592062 = 2.018/gap; count bytes 3647149; match0 bytes 3684474; whole list 6.136/gap, 3.00/record
+runs needing 2+ bytes 1.76%  gaps needing 2+ bytes 0.000%  zero runs 0 (0.000%)
+BAM ops 7207907 = 28831628 bytes, 16.19/gap; SAM text 19130909 = 10.75/gap; varint op-in-low-2-bits 8546092 = 4.800/gap
