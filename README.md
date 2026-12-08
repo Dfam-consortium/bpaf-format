@@ -297,3 +297,14 @@ PYTHONPATH=../RMSK-Proto python3 tests/fixtures/make_fixtures.py
 
 Regenerating is deterministic: the sequence filler is seeded, so the `.bpaf` and `.fa`
 files come back byte-identical unless you change a record.
+
+## Licence
+
+The specifications, the crate and everything else in this repository are
+dedicated to the public domain under [CC0 1.0](LICENSE). No permission is
+needed to use, copy, change or reimplement any of it.
+
+The optional `zstd` dependency (on by default) is the `zstd` crate and the
+Zstandard C library, which are under the BSD licence. A program built with it
+includes that code, so a distributed binary must carry Zstandard's copyright
+notice. Building with `--no-default-features` leaves it out.
