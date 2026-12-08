@@ -1,11 +1,18 @@
 # bpaf-format
 
-A Rust reader and writer for **BPAF** — the Binary Pairwise Alignment Format, version 0.
+A Rust reader and writer for **BPAF** — the Binary Pairwise Alignment Format:
+version 0, and the draft of version 1.
 
-This repository is the home of the BPAF format. The specification,
-[`docs/bpaf-format-v0.md`](docs/bpaf-format-v0.md), is the canonical copy. Other
-projects should link to it rather than keep their own. Changes to the format,
-including new `extensions` bits, are made here first (spec §7.2).
+This repository is the home of the BPAF format. The specifications,
+[`docs/bpaf-format-v0.md`](docs/bpaf-format-v0.md) and the draft
+[`docs/bpaf-format-v1.md`](docs/bpaf-format-v1.md), are the canonical copies.
+Other projects should link to them rather than keep their own. Changes to the
+format, including new version 0 `extensions` bits, are made here first (v0
+spec §7.2).
+
+Most of this README describes version 0, which is the crate's top-level API.
+Version 1 is in the `bpaf_format::v1` module and has its own section,
+[Version 1 draft](#version-1-draft).
 
 The crate is one implementation of the spec. The others are the Python codec in
 RMSK-Proto (`telib/formats/bpaf.py`) and aurora's reader (spec §10). This crate is
@@ -204,11 +211,14 @@ An alignment whose header coordinates disagree with its aligned rows is
 reported and skipped. The options are described at the top of
 `examples/align2bpaf.rs`.
 
-## Version 1 draft (branch `v1-blocks`)
+## Version 1 draft
 
 `bpaf_format::v1` and the `bpaf` command implement the draft of the next
-format version, specified in `docs/bpaf-format-v1.md`. The layout may still
-change before release; the spec lists the open points.
+format version, specified in [`docs/bpaf-format-v1.md`](docs/bpaf-format-v1.md).
+The layout may still change before release, and a file written by one
+revision of the draft may not be readable by the next; the spec lists the
+open points (§14). Version 0 and version 1 files are not readable as each
+other.
 
 * Records are grouped into blocks, each compressed with zstd or stored as it
   is, each ending in a CRC-32. A block index lets a record be read by number,
@@ -221,6 +231,7 @@ change before release; the spec lists the open points.
 * Records may carry named, typed tags.
 * The file records whether its alignments were checked against the original
   sequences, and optionally the names of the sequence files.
+* Tandem repeats are stored against a circular repeat unit (spec appendix A).
 
 zstd comes from the `zstd` crate (the C library, built by cargo) and is a
 default feature; `--no-default-features` builds a crate that reads and writes
@@ -257,10 +268,15 @@ cargo test
 byte-for-byte. `tests/reconstruct_from_fasta.rs` walks a BPAF file and the two FASTA
 files it references, rebuilding every alignment's rows from the sequences — covering
 1-based fully-closed slicing, reverse complementing for `orient_c` targets, and
-terminal indels. No dependencies, no `unsafe`. `tests/sequence_extension.rs` covers
+terminal indels. No `unsafe`; the only dependency is the optional `zstd` crate, used
+by version 1. `tests/sequence_extension.rs` covers
 `EXT_SEQUENCES`: files with one or both sequence tables, reconstruction from the
 embedded letters, and malformed tables; the §6.2.4 worked example is checked byte
 for byte in `src/seq.rs`.
+
+`tests/v1_format.rs` covers version 1, including the three worked examples of its
+spec (§15.1, §15.2, appendix A.5) byte for byte. `tests/bpaf_tool.rs` runs the
+`bpaf` command on RepeatMasker and BLAST+ fixtures.
 
 ### Fixtures
 

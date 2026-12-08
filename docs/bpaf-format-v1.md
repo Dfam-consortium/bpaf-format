@@ -1,8 +1,8 @@
 # BPAF — Binary Pairwise Alignment Format, Version 1 (draft)
 
 This document specifies the on-disk layout of **BPAF version 1**. It is a
-draft: the layout is implemented on the `v1-blocks` branch of this repository
-and may still change before release. Open points are listed in §14.
+draft: the layout is implemented in this repository and may still change
+before release. Open points are listed in §14.
 
 A BPAF file holds pairwise alignments between *query* and *target* sequences.
 Each alignment is stored as coordinates and a gap list, not as aligned rows;
@@ -908,8 +908,8 @@ e8 07                     length 1000
 
 ## 16. Implementation
 
-The `bpaf-format` crate in this repository (`bpaf_format::v1`, branch
-`v1-blocks`) reads and writes this layout. The `bpaf` command built from it
+The `bpaf-format` crate in this repository (module `bpaf_format::v1`) reads
+and writes this layout. The `bpaf` command built from it
 converts RepeatMasker `.align` files, NCBI BLAST+ text reports (blastn,
 blastp, blastx, tblastn) and version 0 files, and prints, summarises and
 verifies version 1 files.
@@ -918,7 +918,7 @@ verifies version 1 files.
 
 | Date | Change |
 |---|---|
-| 2026-12 | First draft, written from the `v1-blocks` implementation. |
+| 2026-12 | First draft, written from the implementation. |
 | 2026-12-07 | Review fixes: §15.1 CRC; unknown `flags` bits are always an error; letters lie after the last block; invalid alphabet pairs; dependencies between `kind` bits; circular targets with `ORIENT_C` and with sort order; wording of §4.2 and §7.3; Appendix A. `kind` is a varint; tail sections (§8.7). |
 | 2026-12-07 | Second review: §15.2 corrected to 100 bytes (`kind` 0x89 is two bytes); Appendix A.4 reworded and the `call` and `unit_source` tags defined; §7.1.3 states the rule for converters with no exception for generated sequences. |
 | 2026-12-07 | §8.6 suggests the metadata keys `program` and `command`. |
