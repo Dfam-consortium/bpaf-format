@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 use crate::record::{SequenceSource, Strand};
+use crate::source::Source;
 
 const TWO_BIT: &[u8; 4] = b"ACGT";
 const FOUR_BIT: &[u8; 16] = b"ACGTBDHKMNRSVWXY";
@@ -421,6 +422,186 @@ impl<'a> SeqEntry<'a> {
         } else {
             FOUR_BIT[((self.four[j / 2] >> (4 - 4 * (j % 2))) & 15) as usize]
         }
+    }
+}
+
+/// A whole nucleotide entry that lies in a file and is read a piece at a time.
+///
+/// [`SeqAt::open`] reads the counts and checks the entry's size. Unlike
+/// [`SeqEntry::parse`] it does not walk the run and mask arrays, so
+/// [`SeqAt::fetch`] checks each value it uses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeqAt {
+    at: u64,
+    runs: u64,
+    masks: u64,
+    /// Letters held by the 2-bit and the 4-bit stream.
+    stored: [u64; 2],
+    len: u32,
+}
+
+impl SeqAt {
+    pub(crate) fn open(src: &Source, at: u64, size: u64) -> Result<SeqAt> {
+        let short = || bad(format!("entry of {size} bytes is too short for its counts"));
+        if size < 8 {
+            return Err(short());
+        }
+        let runs = src.u32(at, "runCount")? as u64;
+        if 8 + 8 * runs > size {
+            return Err(short());
+        }
+        let masks = src.u32(at + 4 + 8 * runs, "maskCount")? as u64;
+        let mut e = SeqAt { at, runs, masks, stored: [0, 0], len: 0 };
+        if runs > 0 {
+            e.len = e.run_end(src, runs - 1)?;
+            // The last even-numbered run ends the 2-bit stream, the last
+            // odd-numbered run the 4-bit stream.
+            let last_even = (runs - 1) & !1;
+            e.stored[0] = e.data_end(src, last_even)? as u64;
+            if runs > 1 {
+                e.stored[1] = e.data_end(src, (runs - 2) | 1)? as u64;
+            }
+        }
+        let total = e.four_at() - at + e.stored[1].div_ceil(2);
+        if total != size {
+            return Err(bad(format!("entry is {size} bytes but its fields take {total}")));
+        }
+        Ok(e)
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len as u64
+    }
+
+    fn run_end(&self, src: &Source, i: u64) -> Result<u32> {
+        src.u32(self.at + 4 + 4 * i, "runEnds")
+    }
+
+    fn data_end(&self, src: &Source, i: u64) -> Result<u32> {
+        src.u32(self.at + 4 + 4 * self.runs + 4 * i, "runDataEnds")
+    }
+
+    fn mask_start(&self, src: &Source, k: u64) -> Result<u64> {
+        Ok(src.u32(self.at + 8 + 8 * self.runs + 4 * k, "maskStarts")? as u64)
+    }
+
+    fn mask_size(&self, src: &Source, k: u64) -> Result<u64> {
+        Ok(src.u32(self.at + 8 + 8 * self.runs + 4 * self.masks + 4 * k, "maskSizes")? as u64)
+    }
+
+    fn two_at(&self) -> u64 {
+        self.at + 8 + 8 * self.runs + 8 * self.masks
+    }
+
+    fn four_at(&self) -> u64 {
+        self.two_at() + self.stored[0].div_ceil(4)
+    }
+
+    /// `count` letters starting at 0-based position `start`, soft-masking
+    /// applied. Reads only the array entries and stream bytes the span needs.
+    pub(crate) fn fetch(&self, src: &Source, start: u64, count: u64) -> Result<Vec<u8>> {
+        let end = start
+            .checked_add(count)
+            .filter(|&e| e <= self.len as u64)
+            .ok_or_else(|| {
+                Error::SpanMismatch(format!(
+                    "span {}..{} runs past the end of a {}-letter stored sequence",
+                    start,
+                    start.saturating_add(count),
+                    self.len
+                ))
+            })?;
+        let mut out = Vec::with_capacity(count as usize);
+        if count == 0 {
+            return Ok(out);
+        }
+
+        // First run whose end is past `start`.
+        let (mut lo, mut hi) = (0u64, self.runs);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.run_end(src, mid)? as u64 > start {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let mut pos = start;
+        let mut i = lo;
+        while pos < end {
+            let broken = || bad(format!("run {i} of a stored sequence is inconsistent"));
+            if i >= self.runs {
+                return Err(broken());
+            }
+            let run_start = if i == 0 { 0 } else { self.run_end(src, i - 1)? as u64 };
+            let stop = (self.run_end(src, i)? as u64).min(end);
+            if stop == pos {
+                // An empty run: the sequence changes stream here.
+                i += 1;
+                continue;
+            }
+            let data_start = if i >= 2 { self.data_end(src, i - 2)? as u64 } else { 0 };
+            let data_end = self.data_end(src, i)? as u64;
+            if run_start > pos || stop < pos || data_end <= data_start || data_end > self.stored[(i % 2) as usize] {
+                return Err(broken());
+            }
+            let data_len = data_end - data_start;
+            if data_len == 1 {
+                let c = self.letters(src, i, data_start, 1)?[0];
+                out.resize(out.len() + (stop - pos) as usize, c);
+                pos = stop;
+            }
+            // A run that stores fewer letters than its length repeats them.
+            while pos < stop {
+                let offset = (pos - run_start) % data_len;
+                let take = (stop - pos).min(data_len - offset);
+                out.extend(self.letters(src, i, data_start + offset, take)?);
+                pos += take;
+            }
+            i += 1;
+        }
+
+        // Masks that overlap [start, end).
+        let (mut lo, mut hi) = (0u64, self.masks);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.mask_start(src, mid)? + self.mask_size(src, mid)? > start {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        for k in lo..self.masks {
+            let s = self.mask_start(src, k)?;
+            if s >= end {
+                break;
+            }
+            let e = (s + self.mask_size(src, k)?).min(end);
+            let s = s.max(start);
+            if s < e {
+                for b in &mut out[(s - start) as usize..(e - start) as usize] {
+                    b.make_ascii_lowercase();
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stored letters `j .. j + take` of the stream run `i` draws from.
+    fn letters(&self, src: &Source, i: u64, j: u64, take: u64) -> Result<Vec<u8>> {
+        let (base, per) = if i % 2 == 0 { (self.two_at(), 4) } else { (self.four_at(), 2) };
+        let first = j / per;
+        let bytes = src.read(base + first, ((j + take - 1) / per - first + 1) as usize, "stored letters")?;
+        Ok((j..j + take)
+            .map(|j| {
+                let b = bytes[(j / per - first) as usize];
+                if per == 4 {
+                    TWO_BIT[((b >> (6 - 2 * (j % 4))) & 3) as usize]
+                } else {
+                    FOUR_BIT[((b >> (4 - 4 * (j % 2))) & 15) as usize]
+                }
+            })
+            .collect())
     }
 }
 

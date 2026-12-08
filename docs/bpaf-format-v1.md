@@ -227,7 +227,12 @@ A reader presents `score` as one number either way. A writer **should** use
 `float32` holds exactly. `SCORE_INT` without `HAS_SCORE` **must not** be
 written.
 
-The scale of `divergence` is not defined by this version (§14).
+`divergence` is the divergence of the two aligned sequences in hundredths of
+a percent: 32.51% is stored as 3251. A writer rounds to the nearest hundredth.
+A value above 655.35% does not fit, and the field **must** then be left out.
+This version does not say how the divergence is measured (a plain mismatch
+rate or a corrected distance such as Kimura's); a producer **should** name its
+measure under the metadata key `divergence` (§8.6).
 
 ### 5.4 Tags
 
@@ -700,12 +705,13 @@ parameters, the name of the source file. Keys are unique. Nothing in the
 metadata changes how the file is decoded.
 
 Any key may be used. So that tools agree, a writer **should** use these names
-for these two things:
+for these things:
 
 | Key | Value |
 |---|---|
 | `program` | Name and version of the program that wrote the file. |
 | `command` | The program's command line. Optional: it can hold full paths and user names. |
+| `divergence` | What the `divergence` field of the records measures (§5.3), for example `kimura`. |
 
 ### 8.7 Sections
 
@@ -824,14 +830,13 @@ The gap list (§6) and the nucleotide letter encoding (§7.1) are unchanged.
 These are not settled and may change the layout before release.
 
 1. **Protein letters** are one byte per residue and are not compressed.
-2. **`divergence`** has no defined scale.
-3. **Genetic code** for nucleotide/protein records is not recorded.
-4. **Stretches on a circular target** (§5.6 with §7.3) are not defined.
-5. **Is Zstandard required of every reader?** The reference crate can be built
+2. **Genetic code** for nucleotide/protein records is not recorded.
+3. **Stretches on a circular target** (§5.6 with §7.3) are not defined.
+4. **Is Zstandard required of every reader?** The reference crate can be built
    without it and then reads only codec 0.
-6. **The letters area has no checksum.** One CRC-32 per fixed-size chunk would
+5. **The letters area has no checksum.** One CRC-32 per fixed-size chunk would
    cover it at negligible cost.
-7. **Limits** on names (length, allowed characters) are not stated.
+6. **Limits** on names (length, allowed characters) are not stated.
 
 ---
 
@@ -922,6 +927,7 @@ verifies version 1 files.
 | 2026-12-07 | Review fixes: §15.1 CRC; unknown `flags` bits are always an error; letters lie after the last block; invalid alphabet pairs; dependencies between `kind` bits; circular targets with `ORIENT_C` and with sort order; wording of §4.2 and §7.3; Appendix A. `kind` is a varint; tail sections (§8.7). |
 | 2026-12-07 | Second review: §15.2 corrected to 100 bytes (`kind` 0x89 is two bytes); Appendix A.4 reworded and the `call` and `unit_source` tags defined; §7.1.3 states the rule for converters with no exception for generated sequences. |
 | 2026-12-07 | §8.6 suggests the metadata keys `program` and `command`. |
+| 2026-12-07 | §5.3 fixes the scale of `divergence` at hundredths of a percent; §8.6 suggests the metadata key `divergence`. |
 
 ---
 

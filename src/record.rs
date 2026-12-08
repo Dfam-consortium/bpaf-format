@@ -70,6 +70,9 @@ pub struct Record {
     pub scoring_system: Option<String>,
     pub score: Option<f32>,
     pub evalue: Option<f64>,
+    /// Divergence. In a version 1 file this is in hundredths of a percent
+    /// (3251 is 32.51%; v1 spec §5.3). Version 0 leaves the scale to the
+    /// producer, and the field's name dates from then.
     pub div_pm: Option<u16>,
     pub bit_score: Option<f32>,
     pub cigar: Option<Cigar>,

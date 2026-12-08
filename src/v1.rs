@@ -64,17 +64,20 @@
 //! sequence stored in the file needs no such tie.
 //! ```
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::cigar::Cigar;
 use crate::crc32::crc32;
 use crate::error::{Error, Result};
 use crate::md5::sequence_md5;
 use crate::record::{Record, SequenceSource, Strand, TagValue, UNKNOWN_SCORING_SYSTEM};
-use crate::seq::{complement, encode_sequence, SeqEntry};
+use crate::seq::{complement, encode_sequence, SeqAt, SeqEntry};
+use crate::source::Source;
 use crate::translate::{reconstruct_translated, PairKind, RowUnit};
 use crate::varint::{put_uleb, zigzag, Cursor};
 use crate::{FOOTER_LEN, HEADER_LEN, MAGIC};
@@ -171,6 +174,8 @@ pub mod meta_key {
     pub const PROGRAM: &str = "program";
     /// The program's command line.
     pub const COMMAND: &str = "command";
+    /// What the records' divergence field measures, for example `kimura`.
+    pub const DIVERGENCE: &str = "divergence";
 }
 
 /// How the writer stores each block.
@@ -667,7 +672,7 @@ impl<W: Write> Writer<W> {
     }
 
     /// Record the length and MD5 of a query sequence that the caller counted
-    /// from its letters without keeping them (see [`SequenceMd5`]).
+    /// from its letters without keeping them (see [`crate::SequenceMd5`]).
     ///
     /// The effect is that of [`Writer::add_query_sequence`] without storing
     /// the letters: the length is counted, not stated. It may be called
@@ -1378,9 +1383,22 @@ struct Stored {
     letters: Option<(usize, usize)>,
 }
 
-/// Reads a version 1 file held in memory.
+/// What a block's header says, and how long that header is.
+struct BlockHead {
+    codec: u8,
+    mask: u8,
+    raw_len: u64,
+    head_len: usize,
+    stored_len: usize,
+}
+
+/// Reads a version 1 file.
+///
+/// [`Reader::open`] reads the tail and then only the blocks and stored
+/// letters a call needs. [`Reader::from_path`] and [`Reader::from_vec`] hold
+/// the whole file in memory, which is quicker when most of it will be read.
 pub struct Reader {
-    data: Vec<u8>,
+    src: Source,
     tail_start: usize,
     tail_raw_len: usize,
     letters_bytes: u64,
@@ -1409,39 +1427,59 @@ fn read_string(c: &mut Cursor<'_>, what: &'static str) -> Result<String> {
 }
 
 impl Reader {
+    /// Read the whole file into memory.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Reader> {
         Reader::from_vec(std::fs::read(path)?)
     }
 
+    /// Open a file and read only its header, footer and tail. Blocks and
+    /// stored letters are read from the file when they are asked for.
+    pub fn open(path: impl AsRef<Path>) -> Result<Reader> {
+        Reader::from_source(Source::open(File::open(path)?)?)
+    }
+
     pub fn from_vec(data: Vec<u8>) -> Result<Reader> {
-        let len = data.len();
-        if len < HEADER_LEN + FOOTER_LEN {
-            return Err(Error::TooShort { len });
+        Reader::from_source(Source::Memory(data))
+    }
+
+    fn from_source(src: Source) -> Result<Reader> {
+        let (tail_start, tail) = Self::read_tail(&src)?;
+        Self::parse_tail(src, tail_start, tail)
+    }
+
+    /// Check the header and footer; return where the tail starts and its
+    /// uncompressed bytes.
+    fn read_tail(src: &Source) -> Result<(usize, Vec<u8>)> {
+        let len = src.len();
+        if len < (HEADER_LEN + FOOTER_LEN) as u64 {
+            return Err(Error::TooShort { len: len as usize });
         }
-        if !data.starts_with(MAGIC) || &data[len - MAGIC.len()..] != MAGIC {
+        let off = len - FOOTER_LEN as u64;
+        let head = src.read(0, HEADER_LEN, "header")?;
+        let foot = src.read(off, FOOTER_LEN, "footer")?;
+        if !head.starts_with(MAGIC) || &foot[8..] != MAGIC {
             return Err(Error::BadMagic);
         }
-        let version = data[MAGIC.len()];
+        let version = head[MAGIC.len()];
         if version != VERSION {
             return Err(Error::UnsupportedVersion {
                 found: version,
                 supported: VERSION,
             });
         }
-        if data[MAGIC.len() + 1] != 0 {
+        if head[MAGIC.len() + 1] != 0 {
             return Err(Error::BadBlock("the header's reserved byte is not 0".into()));
         }
-        let off = len - FOOTER_LEN;
-        let tail_start = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
-        if tail_start < HEADER_LEN as u64 || tail_start > off as u64 {
+        let tail_start = u64::from_le_bytes(foot[..8].try_into().unwrap());
+        if tail_start < HEADER_LEN as u64 || tail_start > off {
             return Err(Error::BadTablesStart {
                 tables_start: tail_start,
-                len,
+                len: len as usize,
             });
         }
-        let tail_start = tail_start as usize;
         // The tail is stored like a block: a codec, two lengths, the bytes.
-        let mut outer = Cursor::new(&data, tail_start, off);
+        let bytes = src.read(tail_start, (off - tail_start) as usize, "tail")?;
+        let mut outer = Cursor::new(&bytes, 0, bytes.len());
         let codec = outer.u8("tail codec")?;
         let raw_len = outer.uleb("tail raw length")?;
         let stored_len = outer.uleb("tail stored length")?;
@@ -1451,7 +1489,7 @@ impl Reader {
             )));
         }
         let stored = outer.take(stored_len as usize, "tail bytes")?;
-        let covered = &data[tail_start..outer.pos()];
+        let covered = &bytes[..outer.pos()];
         let crc = u32::from_le_bytes(outer.take(4, "tail checksum")?.try_into().unwrap());
         if crc != crc32(&[covered]) {
             return Err(Error::BadBlock("the tail does not match its checksum".into()));
@@ -1464,6 +1502,10 @@ impl Reader {
         if tail.len() as u64 != raw_len {
             return Err(Error::BadBlock("the tail did not decode to its stated size".into()));
         }
+        Ok((tail_start as usize, tail))
+    }
+
+    fn parse_tail(src: Source, tail_start: usize, tail: Vec<u8>) -> Result<Reader> {
         let mut c = Cursor::new(&tail, 0, tail.len());
         let mut letters_bytes = 0u64;
 
@@ -1635,7 +1677,7 @@ impl Reader {
         let reader = Reader {
             tail_raw_len: tail.len(),
             letters_bytes,
-            data,
+            src,
             tail_start,
             mats,
             sides,
@@ -1651,10 +1693,8 @@ impl Reader {
         };
         // Stored letters lie between the last block and the tail (spec §7).
         // A last block too damaged to measure is reported when it is read.
-        let blocks_end = match reader.blocks.len().checked_sub(1).map(|i| reader.block_header(i, false)) {
-            Some(Ok((_, _, _, stored))) => {
-                stored.as_ptr() as usize - reader.data.as_ptr() as usize + stored.len() + 4
-            }
+        let blocks_end = match reader.blocks.len().checked_sub(1).map(|i| (i, reader.block_head(i))) {
+            Some((i, Ok(h))) => reader.blocks[i].offset as usize + h.head_len + h.stored_len + 4,
             _ => HEADER_LEN,
         };
         for s in reader.sides.iter().flatten() {
@@ -1718,15 +1758,26 @@ impl Reader {
             if (k.first_idx, k.first_start) > (idx, end) {
                 break;
             }
-            for r in self.block_records(i)? {
-                let (id, a, b) = if side == 0 {
-                    (&r.query_id, r.query_start, r.query_end)
+            // Only a record that overlaps is decoded in full; of the others
+            // the leading fields and the two lengths are enough.
+            let (raw, mask) = self.block_raw(i)?;
+            let mut pos = 0;
+            let mut prev = Lead::default();
+            for _ in 0..self.blocks[i].n_records {
+                let before = prev;
+                let (mut c, body_end) = read_lead(&raw, pos, mask, &mut prev)?;
+                let q_len = c.uleb("q_len")?;
+                let t_len = c.uleb("t_len")?;
+                let (on, a, len) = if side == 0 {
+                    (prev.qidx, prev.q_start, q_len)
                 } else {
-                    (&r.target_id, r.target_start, r.target_end)
+                    (prev.tidx, prev.t_start, t_len)
                 };
-                if id == name && a <= end && b >= start {
-                    out.push(r);
+                if on == idx && a <= end && a.saturating_add(len) > start {
+                    prev = before;
+                    out.push(self.decode(&raw, pos, mask, &mut prev)?.0);
                 }
+                pos = body_end;
             }
         }
         Ok(out)
@@ -1786,25 +1837,35 @@ impl Reader {
     /// and in stored sequence letters.
     pub fn sizes(&self) -> (usize, usize, usize, u64) {
         (
-            self.data.len(),
-            self.data.len() - FOOTER_LEN - self.tail_start,
+            self.src.len() as usize,
+            self.src.len() as usize - FOOTER_LEN - self.tail_start,
             self.tail_raw_len,
             self.letters_bytes,
         )
     }
 
-    /// The codec, stored size, uncompressed size and `delta` byte of block `i`.
-    pub fn block_sizes(&self, i: usize) -> Result<(u8, u64, u64, u8)> {
-        let (codec, mask, raw_len, stored) = self.block_header(i, false)?;
-        Ok((codec, stored.len() as u64, raw_len, mask))
+    /// Bytes read from the file so far by a reader made with
+    /// [`Reader::open`]. A reader that holds the file in memory reports the
+    /// file's size.
+    pub fn bytes_read(&self) -> u64 {
+        self.src.bytes_read()
     }
 
-    fn block_header(&self, i: usize, check: bool) -> Result<(u8, u8, u64, &[u8])> {
+    /// The codec, stored size, uncompressed size and `delta` byte of block `i`.
+    pub fn block_sizes(&self, i: usize) -> Result<(u8, u64, u64, u8)> {
+        let h = self.block_head(i)?;
+        Ok((h.codec, h.stored_len as u64, h.raw_len, h.mask))
+    }
+
+    fn block_head(&self, i: usize) -> Result<BlockHead> {
         let b = self
             .blocks
             .get(i)
             .ok_or_else(|| Error::BadBlock(format!("no block {i}")))?;
-        let mut c = Cursor::new(&self.data, b.offset as usize, self.tail_start);
+        // A header is two bytes and three varints: 32 bytes at most.
+        let room = self.tail_start as u64 - b.offset;
+        let bytes = self.src.read(b.offset, room.min(32) as usize, "block header")?;
+        let mut c = Cursor::new(&bytes, 0, bytes.len());
         let codec = c.u8("block codec")?;
         let mask = c.u8("block delta byte")?;
         if mask & !delta::KNOWN != 0 {
@@ -1821,35 +1882,47 @@ impl Reader {
                 b.n_records
             )));
         }
-        if raw_len > MAX_BLOCK_BYTES || stored_len > c.remaining() as u64 {
+        let left = room - c.pos() as u64;
+        if raw_len > MAX_BLOCK_BYTES || stored_len > left {
             return Err(Error::BadBlock(format!(
                 "block {i} has an impossible size (raw {raw_len}, stored {stored_len})"
             )));
         }
-        let stored = c.take(stored_len as usize, "block bytes")?;
-        let covered = &self.data[b.offset as usize..c.pos()];
-        let crc = u32::from_le_bytes(c.take(4, "block checksum")?.try_into().unwrap());
-        if check && crc != crc32(&[covered]) {
-            return Err(Error::BadBlock(format!("block {i} does not match its checksum")));
+        if left - stored_len < 4 {
+            return Err(Error::Truncated { what: "block checksum" });
         }
-        Ok((codec, mask, raw_len, stored))
+        Ok(BlockHead {
+            codec,
+            mask,
+            raw_len,
+            head_len: c.pos(),
+            stored_len: stored_len as usize,
+        })
     }
 
     /// The uncompressed bytes of block `i`, and its `delta` byte.
     fn block_raw(&self, i: usize) -> Result<(Vec<u8>, u8)> {
-        let (codec, mask, raw_len, stored) = self.block_header(i, true)?;
-        let raw = match codec {
+        let h = self.block_head(i)?;
+        let covered = h.head_len + h.stored_len;
+        let bytes = self.src.read(self.blocks[i].offset, covered + 4, "block")?;
+        let crc = u32::from_le_bytes(bytes[covered..].try_into().unwrap());
+        if crc != crc32(&[&bytes[..covered]]) {
+            return Err(Error::BadBlock(format!("block {i} does not match its checksum")));
+        }
+        let stored = &bytes[h.head_len..covered];
+        let raw = match h.codec {
             CODEC_NONE => stored.to_vec(),
-            CODEC_ZSTD => decompress(stored, raw_len as usize)?,
+            CODEC_ZSTD => decompress(stored, h.raw_len as usize)?,
             other => return Err(Error::UnsupportedCodec { codec: other }),
         };
-        if raw.len() as u64 != raw_len {
+        if raw.len() as u64 != h.raw_len {
             return Err(Error::BadBlock(format!(
-                "block {i} decoded to {} bytes, not {raw_len}",
-                raw.len()
+                "block {i} decoded to {} bytes, not {}",
+                raw.len(),
+                h.raw_len
             )));
         }
-        Ok((raw, mask))
+        Ok((raw, h.mask))
     }
 
     /// All records of block `i`.
@@ -2026,72 +2099,70 @@ impl Reader {
     }
 
     fn sequences(&self, which: usize) -> Result<Sequences<'_>> {
-        let mut map = HashMap::with_capacity(self.sides[which].len());
-        let mut stored = 0;
-        for s in &self.sides[which] {
-            let letters = match s.letters {
-                None => Letters::None,
-                Some((at, n)) => {
-                    stored += 1;
-                    let mut bytes = &self.data[at..at + n];
-                    let named = |e| match e {
-                        Error::InvalidSequence(m) => {
-                            Error::InvalidSequence(format!("{}: {m}", s.info.name))
-                        }
-                        other => other,
-                    };
-                    let mut intervals = Vec::new();
-                    if s.info.partial {
-                        let mut c = Cursor::new(bytes, 0, bytes.len());
-                        let count = c.uleb("interval count")?;
-                        if count > c.remaining() as u64 {
-                            return Err(Error::Truncated { what: "intervals" });
-                        }
-                        let (mut end, mut held) = (0u64, 0u64);
-                        for _ in 0..count {
-                            let gap = c.uleb("interval gap")?;
-                            let len = c.uleb("interval length")?;
-                            let start = end.checked_add(gap);
-                            let stop = start.and_then(|s| s.checked_add(len));
-                            let (Some(start), Some(stop)) = (start, stop) else {
-                                return Err(named(Error::InvalidSequence("interval overflows".into())));
-                            };
-                            intervals.push(Interval { start, len, held });
-                            held += len;
-                            end = stop;
-                        }
-                        if s.info.length.is_some_and(|n| end > n) {
-                            return Err(named(Error::InvalidSequence(
-                                "stored stretches run past the sequence's length".into(),
-                            )));
-                        }
-                        bytes = &bytes[c.pos()..];
-                        let whole = if s.info.alphabet == Alphabet::Nucleotide {
-                            Whole::Nucleotide(SeqEntry::parse(bytes).map_err(named)?)
-                        } else {
-                            Whole::Bytes(bytes)
-                        };
-                        if whole.len() != held {
-                            return Err(named(Error::InvalidSequence(format!(
-                                "intervals cover {held} letters but {} are stored",
-                                whole.len()
-                            ))));
-                        }
-                        Letters::Partial(intervals, whole)
-                    } else if s.info.alphabet == Alphabet::Nucleotide {
-                        Letters::Whole(Whole::Nucleotide(SeqEntry::parse(bytes).map_err(named)?))
-                    } else {
-                        Letters::Whole(Whole::Bytes(bytes))
-                    }
-                }
-            };
-            map.insert(s.info.name.as_str(), (s.info.length, letters));
+        let side = &self.sides[which];
+        let mut loaded = HashMap::new();
+        // A file in memory is checked whole here. One read from disk is
+        // checked a sequence at a time, as each is first asked for.
+        if matches!(self.src, Source::Memory(_)) {
+            for (i, s) in side.iter().enumerate() {
+                loaded.insert(i, Rc::new(self.letters(s)?));
+            }
         }
         Ok(Sequences {
-            map,
-            stored,
+            reader: self,
+            which,
+            loaded: RefCell::new(loaded),
+            stored: side.iter().filter(|s| s.letters.is_some()).count(),
             fallback: None,
         })
+    }
+
+    /// Locate and check the stored letters of one sequence.
+    fn letters(&self, s: &Stored) -> Result<Letters<'_>> {
+        let Some((at, n)) = s.letters else {
+            return Ok(Letters::None);
+        };
+        let named = |e| match e {
+            Error::InvalidSequence(m) => Error::InvalidSequence(format!("{}: {m}", s.info.name)),
+            other => other,
+        };
+        // The stretch list has no stated size: read more until it parses.
+        let mut list = None;
+        let mut want = n.min(1 << 16);
+        while s.info.partial && list.is_none() {
+            let bytes = self.src.read(at as u64, want, "intervals")?;
+            match read_intervals(&bytes) {
+                Err(Error::Truncated { .. }) if want < n => want = n.min(want.saturating_mul(4)),
+                Err(e) => return Err(named(e)),
+                Ok(found) => list = Some(found),
+            }
+        }
+        let skip = list.as_ref().map_or(0, |l| l.used);
+        let (at, n) = (at + skip, n - skip);
+        let whole = match (&self.src, s.info.alphabet == Alphabet::Nucleotide) {
+            (Source::Memory(data), true) => {
+                Whole::Nucleotide(SeqEntry::parse(&data[at..at + n]).map_err(named)?)
+            }
+            (Source::Memory(data), false) => Whole::Bytes(&data[at..at + n]),
+            (src, true) => Whole::NucleotideAt(src, SeqAt::open(src, at as u64, n as u64).map_err(named)?),
+            (src, false) => Whole::BytesAt(src, at as u64, n as u64),
+        };
+        let Some(list) = list else {
+            return Ok(Letters::Whole(whole));
+        };
+        if s.info.length.is_some_and(|n| list.end > n) {
+            return Err(named(Error::InvalidSequence(
+                "stored stretches run past the sequence's length".into(),
+            )));
+        }
+        if whole.len() != list.held {
+            return Err(named(Error::InvalidSequence(format!(
+                "intervals cover {} letters but {} are stored",
+                list.held,
+                whole.len()
+            ))));
+        }
+        Ok(Letters::Partial(list.intervals, whole))
     }
 
     /// Rebuild the aligned rows of `rec`, whatever its alphabets.
@@ -2206,10 +2277,12 @@ impl Iterator for Records<'_> {
     }
 }
 
-/// Letters held end to end.
+/// Letters held end to end, in memory or at a place in the file.
 enum Whole<'a> {
     Nucleotide(SeqEntry<'a>),
     Bytes(&'a [u8]),
+    NucleotideAt(&'a Source, SeqAt),
+    BytesAt(&'a Source, u64, u64),
 }
 
 impl Whole<'_> {
@@ -2217,26 +2290,31 @@ impl Whole<'_> {
         match self {
             Whole::Nucleotide(e) => e.len(),
             Whole::Bytes(b) => b.len() as u64,
+            Whole::NucleotideAt(_, e) => e.len(),
+            Whole::BytesAt(_, _, n) => *n,
         }
     }
 
     /// `count` letters from 0-based `at`.
     fn fetch(&self, id: &str, at: u64, count: u64) -> Result<Vec<u8>> {
+        let named = |e| match e {
+            Error::SpanMismatch(m) => Error::SpanMismatch(format!("{id}: {m}")),
+            other => other,
+        };
+        if matches!(self, Whole::Bytes(_) | Whole::BytesAt(..)) && at + count > self.len() {
+            return Err(Error::SpanMismatch(format!(
+                "{id}:{}-{} is past the end of the sequence ({})",
+                at + 1,
+                at + count,
+                self.len()
+            )));
+        }
         match self {
-            Whole::Nucleotide(e) => e.fetch(at, count).map_err(|e| match e {
-                Error::SpanMismatch(m) => Error::SpanMismatch(format!("{id}: {m}")),
-                other => other,
-            }),
-            Whole::Bytes(b) => {
-                if at + count > b.len() as u64 {
-                    return Err(Error::SpanMismatch(format!(
-                        "{id}:{}-{} is past the end of the sequence ({})",
-                        at + 1,
-                        at + count,
-                        b.len()
-                    )));
-                }
-                Ok(b[at as usize..(at + count) as usize].to_vec())
+            Whole::Nucleotide(e) => e.fetch(at, count).map_err(named),
+            Whole::NucleotideAt(src, e) => e.fetch(src, at, count).map_err(named),
+            Whole::Bytes(b) => Ok(b[at as usize..(at + count) as usize].to_vec()),
+            Whole::BytesAt(src, base, _) => {
+                Ok(src.read(base + at, count as usize, "stored letters")?.into_owned())
             }
         }
     }
@@ -2248,6 +2326,40 @@ struct Interval {
     start: u64,
     len: u64,
     held: u64,
+}
+
+/// The stretch list at the start of a partly stored sequence's entry.
+struct IntervalList {
+    intervals: Vec<Interval>,
+    /// Bytes the list takes.
+    used: usize,
+    /// Where the last stretch ends.
+    end: u64,
+    /// Letters in all stretches.
+    held: u64,
+}
+
+fn read_intervals(bytes: &[u8]) -> Result<IntervalList> {
+    let mut c = Cursor::new(bytes, 0, bytes.len());
+    let count = c.uleb("interval count")?;
+    if count > c.remaining() as u64 {
+        return Err(Error::Truncated { what: "intervals" });
+    }
+    let mut intervals = Vec::new();
+    let (mut end, mut held) = (0u64, 0u64);
+    for _ in 0..count {
+        let gap = c.uleb("interval gap")?;
+        let len = c.uleb("interval length")?;
+        let start = end.checked_add(gap);
+        let stop = start.and_then(|s| s.checked_add(len));
+        let (Some(start), Some(stop)) = (start, stop) else {
+            return Err(Error::InvalidSequence("interval overflows".into()));
+        };
+        intervals.push(Interval { start, len, held });
+        held += len;
+        end = stop;
+    }
+    Ok(IntervalList { intervals, used: c.pos(), end, held })
 }
 
 enum Letters<'a> {
@@ -2262,7 +2374,10 @@ enum Letters<'a> {
 /// the file when stored, otherwise from the fallback given with
 /// [`Sequences::or`].
 pub struct Sequences<'a> {
-    map: HashMap<&'a str, (Option<u64>, Letters<'a>)>,
+    reader: &'a Reader,
+    which: usize,
+    /// By index into the sequence table.
+    loaded: RefCell<HashMap<usize, Rc<Letters<'a>>>>,
     stored: usize,
     fallback: Option<&'a dyn SequenceSource>,
 }
@@ -2278,13 +2393,29 @@ impl<'a> Sequences<'a> {
         self.stored
     }
 
+    /// The table entry of `id` and its letters, read on first use.
+    fn entry(&self, id: &str) -> Result<Option<(&'a SeqInfo, Rc<Letters<'a>>)>> {
+        let reader = self.reader;
+        let Some(&i) = reader.names[self.which].get(id) else {
+            return Ok(None);
+        };
+        let stored = &reader.sides[self.which][i];
+        if let Some(l) = self.loaded.borrow().get(&i) {
+            return Ok(Some((&stored.info, l.clone())));
+        }
+        let l = Rc::new(reader.letters(stored)?);
+        self.loaded.borrow_mut().insert(i, l.clone());
+        Ok(Some((&stored.info, l)))
+    }
+
     /// The stored stretches of a partly stored sequence, as 1-based closed
-    /// spans. `None` for a sequence stored whole or not at all.
+    /// spans. `None` for a sequence stored whole or not at all, and for one
+    /// whose entry cannot be read.
     pub fn stretches(&self, id: &str) -> Option<Vec<(u64, u64)>> {
-        match self.map.get(id) {
-            Some((_, Letters::Partial(intervals, _))) => Some(
-                intervals.iter().map(|iv| (iv.start + 1, iv.start + iv.len)).collect(),
-            ),
+        match &*self.entry(id).ok()??.1 {
+            Letters::Partial(intervals, _) => {
+                Some(intervals.iter().map(|iv| (iv.start + 1, iv.start + iv.len)).collect())
+            }
             _ => None,
         }
     }
@@ -2292,13 +2423,15 @@ impl<'a> Sequences<'a> {
 
 impl SequenceSource for Sequences<'_> {
     fn get(&self, id: &str, start: u64, end: u64, strand: Strand) -> Result<String> {
-        let letters = self.map.get(id).map(|e| &e.1).unwrap_or(&Letters::None);
+        let entry = self.entry(id)?;
+        let letters = entry.as_ref().map_or(&Letters::None, |e| &*e.1);
         if start == 0 || end < start {
             return Err(Error::SpanMismatch(format!(
                 "{id}:{start}-{end} is not a 1-based closed span"
             )));
         }
-        let protein = |w: &Whole<'_>| matches!(w, Whole::Bytes(_)) && strand == Strand::Minus;
+        let protein =
+            |w: &Whole<'_>| matches!(w, Whole::Bytes(_) | Whole::BytesAt(..)) && strand == Strand::Minus;
         let mut out = match letters {
             Letters::None => {
                 return match self.fallback {
@@ -2340,9 +2473,15 @@ impl SequenceSource for Sequences<'_> {
     }
 
     fn sequence_len(&self, id: &str) -> Result<Option<u64>> {
-        match self.map.get(id) {
-            Some((Some(n), _)) => Ok(Some(*n)),
-            Some((None, Letters::Whole(w))) => Ok(Some(w.len())),
+        let known = match self.reader.names[self.which].get(id) {
+            Some(&i) => self.reader.sides[self.which][i].info.length,
+            None => None,
+        };
+        if known.is_some() {
+            return Ok(known);
+        }
+        match self.entry(id)?.as_ref().map(|e| &*e.1) {
+            Some(Letters::Whole(w)) => Ok(Some(w.len())),
             _ => match self.fallback {
                 Some(f) => f.sequence_len(id),
                 None => Ok(None),
