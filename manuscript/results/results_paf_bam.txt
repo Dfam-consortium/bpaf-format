@@ -1,0 +1,17 @@
+records written: 7372893  failed: 540
+bpaf identical
+records in bam 7372893
+7372893 hg38.paf
+hg38.paf 1013445150
+hg38.paf.gz 247773013
+hg38.paf.zst 185621847
+hg38.sam 810145806
+hg38.sam.gz 185256183
+hg38.sam.zst 146272262
+hg38.u.bam 913587300
+hg38.bam 248475163
+hg38.sorted.bam 248477776
+hg38.u.bam.zst 179635329
+hg38.cram 122026152
+hg38.bpaf 224372624
+paf mx tag bytes 134831685 AS tag bytes 68388071

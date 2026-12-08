@@ -624,7 +624,7 @@ directly follows the 7-byte header.
 
 | Implementation | Language | Read | Write | `EXT_SEQUENCES` | `TARGET_CIRCULAR` |
 |---|---|---|---|---|---|
-| `bpaf-format` crate (this repository) | Rust | yes | yes | tolerated, not decoded | read, written, reconstructed |
+| `bpaf-format` crate (this repository) | Rust | yes | yes | read and written | read, written, reconstructed |
 | `telib/formats/bpaf.py` in [RMSK-Proto](https://github.com/Dfam-consortium/RMSK-Proto) | Python | yes | yes | tolerated, not decoded | not implemented; flag bits not checked (see note) |
 | `src/formats/bpaf.rs` in [aurora](https://github.com/TravisWheelerLab/aurora) | Rust | yes | no | decoded (see note) | not implemented; record rejected |
 

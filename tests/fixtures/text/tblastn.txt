@@ -1,0 +1,127 @@
+TBLASTN 2.17.1+
+
+
+Reference: Stephen F. Altschul, Thomas L. Madden, Alejandro A.
+Schaffer, Jinghui Zhang, Zheng Zhang, Webb Miller, and David J.
+Lipman (1997), "Gapped BLAST and PSI-BLAST: a new generation of
+protein database search programs", Nucleic Acids Res. 25:3389-3402.
+
+
+
+Database: (removed)
+           2 sequences; 1,800 total letters
+
+
+
+Query= I-5_DK_pol#LINE/I
+
+Length=1290
+                                                                      Score     E
+Sequences producing significant alignments:                          (Bits)  Value
+
+fragB                                                                 174     2e-67
+
+
+>fragB
+Length=900
+
+ Score = 174 bits (440),  Expect(2) = 2e-67, Method: Compositional matrix adjust.
+ Identities = 98/192 (51%), Positives = 128/192 (67%), Gaps = 14/192 (7%)
+ Frame = +3
+
+Query  460  WSDLSKDTNFDHKFITQKYTPITINHSPSTSAIEIEKNITKMEFNMALQSLKGSTPGINR  519
+            +S+L    NF  +F   K+     +++PS  A  IE+NIT +E + ALQ+LKG  PG+NR
+Sbjct  180  YSELPGYWNFSEEFRNNKFRKNLYHYTPSPIAQTIEENITYLELSSALQTLKGCAPGLNR  359
+
+Query  520  ISYPMIRNSSLTTXDRIIAQFNQIYNNYIPQSYKISLTIPVLKPNKEKIDINSYRPISLN  579
+            ISY MI+NSS TT +RI   FN+I+N  IPQ++K SL IP+LKPN +K   +S    SL+
+Sbjct  360  ISYQMIKNSSPTTKNRITKLFNEIFNTRIPQAFKTSLIIPILKPNTDKTKTSS----SLS  527
+
+Query  580  CCIGKLLDKIISQRLWWFLTNNRLLHPNQFGFKKGKSTSDSLLYVDHLITKALNSKKHIS  639
+              + K L+KIIS+RLWW +T N LL+ NQFGFKKGKSTSD  L           SK H S
+Sbjct  528  -TVAKTLNKIISKRLWWLVTYNNLLNDNQFGFKKGKSTSDCRL---------TKSKMHTS  677
+
+Query  640  LVSLDFARAFDR  651
+            LV++DF+RAFDR
+Sbjct  678  LVTIDFSRAFDR  713
+
+
+ Score = 89.0 bits (219),  Expect(2) = 2e-67, Method: Compositional matrix adjust.
+ Identities = 43/63 (68%), Positives = 49/63 (78%), Gaps = 0/63 (0%)
+ Frame = +1
+
+Query  652  VEVHSIIDQLIKWKCGPKIINYIKNFMANRKLATRVGSQTSTIHPLENGIPQGSPISVVL  711
+            V VHSII QL +WK GPKII YI NFM+NRK+  RVG  TS   PL NGIPQGSPIS++L
+Sbjct  712  VGVHSIIQQLQEWKTGPKIIKYIINFMSNRKITVRVGPHTSNPLPLFNGIPQGSPISLIL  891
+
+Query  712  FII  714
+            F+I
+Sbjct  892  FLI  900
+
+
+
+Lambda      K        H        a         alpha
+   0.319    0.133    0.402    0.792     4.96 
+
+Gapped
+Lambda      K        H        a         alpha    sigma
+   0.267   0.0410    0.140     1.90     42.6     43.6 
+
+Effective search space used: 643968
+
+
+Query= Jockey-1_DVi_pol#LINE/I-Jockey
+
+Length=906
+                                                                      Score     E
+Sequences producing significant alignments:                          (Bits)  Value
+
+fragA                                                                 210     1e-65
+
+
+>fragA
+Length=900
+
+ Score = 210 bits (534),  Expect = 1e-65, Method: Compositional matrix adjust.
+ Identities = 116/198 (59%), Positives = 144/198 (73%), Gaps = 2/198 (1%)
+ Frame = -2
+
+Query  708  WTAMWNIAINCAKSACVTFTLRPYSCQGLRFDGXTIEQTNSFCYLGVHLDRRLIWGPHIA  767
+            WTA WN+AIN +KSACVTFTLRP +C  L FDG  +    S CYLGVHLDRRL W  HI 
+Sbjct  755  WTAKWNVAINSSKSACVTFTLRPGTCTDLTFDGNPVNNVTSHCYLGVHLDRRLTWRAHIT  576
+
+Query  768  ATRAKCLRRLQKLDWLLKPQSKLHISTKTLLIKTMVTPIWTYAIQVWGTASAHQLrrirv  827
+            + + K L +L+KLDWL    SKL +S+K LLIK ++   W+YAIQVWGTA+  QL R+RV
+Sbjct  575  SVKFKSLAKLKKLDWLFH-SSKLQMSSKALLIKAILALTWSYAIQVWGTAAKSQLNRLRV  399
+
+Query  828  vqakaarkvaGLPWYVTTDAIERDLRLTKVGDQLNFFSSRYSDKLVQHPNAAARALAEPI  887
+            VQ++AA   +GLPW VT   IERDL++  + +Q+NF SSRY+D+L+ HPN  A  LA PI
+Sbjct  398  VQSRAASHASGLPW*VTNQVIERDLKVIPL-NQINFHSSRYADRLMVHPNQLANILANPI  222
+
+Query  888  SErrlrrlHPDDLPTRHI  905
+            S RRL+R+HP DLPTR I
+Sbjct  221  SLRRLKRVHPTDLPTRRI  168
+
+
+
+Lambda      K        H        a         alpha
+   0.322    0.135    0.417    0.792     4.96 
+
+Gapped
+Lambda      K        H        a         alpha    sigma
+   0.267   0.0410    0.140     1.90     42.6     43.6 
+
+Effective search space used: 452574
+
+
+  Database: dna_query.fa
+    Posted date:  Dec 6, 2026  7:18 PM
+  Number of letters in database: 1,800
+  Number of sequences in database:  2
+
+
+
+Matrix: BLOSUM62
+Gap Penalties: Existence: 11, Extension: 1
+Neighboring words threshold: 13
+Window for multiple hits: 40

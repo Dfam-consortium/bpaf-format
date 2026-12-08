@@ -1,0 +1,182 @@
+BLASTX 2.17.1+
+
+
+Reference: Stephen F. Altschul, Thomas L. Madden, Alejandro A.
+Schaffer, Jinghui Zhang, Zheng Zhang, Webb Miller, and David J.
+Lipman (1997), "Gapped BLAST and PSI-BLAST: a new generation of
+protein database search programs", Nucleic Acids Res. 25:3389-3402.
+
+
+
+Database: (removed)
+           5 sequences; 3,928 total letters
+
+
+
+Query= fragA
+
+Length=900
+                                                                      Score     E
+Sequences producing significant alignments:                          (Bits)  Value
+
+Jockey-1_DVi_pol#LINE/I-Jockey                                        226     3e-71
+Jockey-1_CQ_pol#LINE/I-Jockey                                         38.9    1e-06
+
+
+>Jockey-1_DVi_pol#LINE/I-Jockey
+Length=906
+
+ Score = 226 bits (577),  Expect = 3e-71, Method: Compositional matrix adjust.
+ Identities = 115/196 (59%), Positives = 143/196 (73%), Gaps = 2/196 (1%)
+ Frame = -2
+
+Query  755  WTAKWNVAINSSKSACVTFTLRPGTCTDLTFDGNPVNNVTSHCYLGVHLDRRLTWRAHIT  576
+            WTA WN+AIN +KSACVTFTLRP +C  L FDG  +    S CYLGVHLDRRL W  HI 
+Sbjct  708  WTAMWNIAINCAKSACVTFTLRPYSCQGLRFDGXTIEQTNSFCYLGVHLDRRLIWGPHIA  767
+
+Query  575  SVKFKSLAKLKKLDWLFH-SSKLQMSSkallikailaLTWSYAIQVWGTAAKSQLNRLRV  399
+            + + K L +L+KLDWL    SKL +S+K LLIK ++   W+YAIQVWGTA+  QL R+RV
+Sbjct  768  ATRAKCLRRLQKLDWLLKPQSKLHISTKTLLIKTMVTPIWTYAIQVWGTASAHQLRRIRV  827
+
+Query  398  VQSRAASHASGLPW*VTNQVIERDLKVIPL-NQINFHSSRYADRLMVHPNQLANILANPI  222
+            VQ++AA   +GLPW VT   IERDL++  + +Q+NF SSRY+D+L+ HPN  A  LA PI
+Sbjct  828  VQAKAARKVAGLPWYVTTDAIERDLRLTKVGDQLNFFSSRYSDKLVQHPNAAARALAEPI  887
+
+Query  221  SLRRLKRVHPTDLPTR  174
+            S RRL+R+HP DLPTR
+Sbjct  888  SERRLRRLHPDDLPTR  903
+
+
+>Jockey-1_CQ_pol#LINE/I-Jockey
+Length=884
+
+ Score = 38.9 bits (89),  Expect = 1e-06, Method: Compositional matrix adjust.
+ Identities = 42/158 (27%), Positives = 74/158 (47%), Gaps = 10/158 (6%)
+ Frame = -2
+
+Query  812  RTYIFNLQRSPGMAACSRKWTAKWNVAINSSKSACVTFTL----RPGTCTDLTFDGNPVN  645
+            R  +  LQ+  G+   S ++   W + IN++K+  + F L    R     D+    N V+
+Sbjct  686  RYLVGRLQK--GLDVLS-EYFGDWKIRINAAKTQTIIFPLSKSARFVPKDDVLIKMNDVS  742
+
+Query  644  NVTSH--CYLGVHLDRRLTWRAHITSVKFKSLAKLKKLDWLFH-SSKLQMSSkallikai  474
+               S    YLG+ LD +L +R H+  +  K    ++ L  L +  SKL + +K  + K I
+Sbjct  743  IPWSKEVVYLGLILDSKLLFRQHVDKILNKCSILIRCLYPLINRKSKLSLKNKLAVYKQI  802
+
+Query  473  laLTWSYAIQVWGTAAKSQLNRLRVVQSRAASHASGLP  360
+            +     YA+ VW   A++   +L+ VQ++       +P
+Sbjct  803  IYPVIEYAVPVWECCARTHKLKLQRVQNKVLKMVLNVP  840
+
+
+
+Lambda      K        H        a         alpha
+   0.318    0.134    0.401    0.792     4.96 
+
+Gapped
+Lambda      K        H        a         alpha    sigma
+   0.267   0.0410    0.140     1.90     42.6     43.6 
+
+Effective search space used: 944265
+
+
+Query= fragB
+
+Length=900
+                                                                      Score     E
+Sequences producing significant alignments:                          (Bits)  Value
+
+I-5_DK_pol#LINE/I                                                     163     3e-68
+Jockey-1_CQ_pol#LINE/I-Jockey                                         46.2    5e-09
+
+
+>I-5_DK_pol#LINE/I
+Length=1290
+
+ Score = 163 bits (412),  Expect(3) = 3e-68, Method: Compositional matrix adjust.
+ Identities = 96/192 (50%), Positives = 124/192 (65%), Gaps = 14/192 (7%)
+ Frame = +3
+
+Query  180  YSELPGYWNFSEEFRNNKFRKNLYHYTPSPIAQTIEENITYLELSSALQTLKGCAPGLNR  359
+            +S+L    NF  +F   K+     +++PS  A  IE+NIT +E + ALQ+LKG  PG+NR
+Sbjct  460  WSDLSKDTNFDHKFITQKYTPITINHSPSTSAIEIEKNITKMEFNMALQSLKGSTPGINR  519
+
+Query  360  ISYQMIKNSSPTTKNRITKLFNEIFNTRIPQAFKTSLIIPILKPNtdktktssslstva-  536
+            ISY MI+NSS TT +RI   FN+I+N  IPQ++K SL IP+LKPN +K   +S       
+Sbjct  520  ISYPMIRNSSLTTXDRIIAQFNQIYNNYIPQSYKISLTIPVLKPNKEKIDINSYRPISLN  579
+
+Query  537  ----ktLNKIISKRLWWLVTYNNLLNDNQFGFKKGKSTSDCRL---------TKSKMHTS  677
+                K L+KIIS+RLWW +T N LL+ NQFGFKKGKSTSD  L           SK H S
+Sbjct  580  CCIGKLLDKIISQRLWWFLTNNRLLHPNQFGFKKGKSTSDSLLYVDHLITKALNSKKHIS  639
+
+Query  678  LVTIDFSRAFDR  713
+            LV++DF+RAFDR
+Sbjct  640  LVSLDFARAFDR  651
+
+
+ Score = 89.0 bits (219),  Expect(3) = 3e-68, Method: Compositional matrix adjust.
+ Identities = 43/63 (68%), Positives = 49/63 (78%), Gaps = 0/63 (0%)
+ Frame = +1
+
+Query  712  VGVHSIIQQLQEWKTGPKIIKYIINFMSNRKITVRVGPHTSNPLPLFNGIPQGSPISLIL  891
+            V VHSII QL +WK GPKII YI NFM+NRK+  RVG  TS   PL NGIPQGSPIS++L
+Sbjct  652  VEVHSIIDQLIKWKCGPKIINYIKNFMANRKLATRVGSQTSTIHPLENGIPQGSPISVVL  711
+
+Query  892  FLI  900
+            F+I
+Sbjct  712  FII  714
+
+
+ Score = 35.0 bits (79),  Expect(3) = 3e-68, Method: Compositional matrix adjust.
+ Identities = 31/72 (43%), Positives = 46/72 (64%), Gaps = 11/72 (15%)
+ Frame = +2
+
+Query  2    YRGKNSKFRFELK-RKKEASSSFTSTIQLTTPSSKIWANIRRFT--NPENNEATLAS---  163
+            YR  N++ + E+K RK EA+++FTSTIQ  TP++K+W+NIRRF   NP      + +   
+Sbjct  385  YRRANARLKREIKTRKTEATTTFTSTIQTKTPTTKVWSNIRRFCGLNPAKQIHCITTTNE  444
+
+Query  164  -----NEIANIF  184
+                 N+IAN+F
+Sbjct  445  TTTDKNKIANLF  456
+
+
+>Jockey-1_CQ_pol#LINE/I-Jockey
+Length=884
+
+ Score = 46.2 bits (108),  Expect = 5e-09, Method: Compositional matrix adjust.
+ Identities = 46/158 (29%), Positives = 78/158 (49%), Gaps = 16/158 (10%)
+ Frame = +3
+
+Query  285  EENITYLELSSALQTLKGC-APGLNRISYQMIKNSSPTTKNRITKLFNEIFNTR-IPQAF  458
+            + +++  E+  A++ +K   APG + I   ++K  S      +  +FN+       P  +
+Sbjct  434  DSHVSGEEVKVAVKQMKNMKAPGFDNIFNLVLKKQSDQFFQHLANIFNKCLQLGYFPTNW  493
+
+Query  459  KTSLIIPILKPNtdktktss-----slstvaktLNKIISKRLWWLVTYNNLLNDNQFGFK  623
+            K   +IPILKP  D T  +S      LS+++K   K+I  RL      NN++ + QFGF+
+Sbjct  494  KLGKVIPILKPQKDPTSPTSYRPISLLSSLSKLFEKVIYSRLLDFTNDNNIILNEQFGFR  553
+
+Query  624  KGKSTSD--CRLTK-------SKMHTSLVTIDFSRAFD  710
+            KG +T+    R+TK           T++  +D  +AFD
+Sbjct  554  KGHNTAHQLTRVTKIIKQNKLESKSTAMALLDVEKAFD  591
+
+
+
+Lambda      K        H        a         alpha
+   0.318    0.134    0.401    0.792     4.96 
+
+Gapped
+Lambda      K        H        a         alpha    sigma
+   0.267   0.0410    0.140     1.90     42.6     43.6 
+
+Effective search space used: 944265
+
+
+  Database: proteins.fa
+    Posted date:  Dec 6, 2026  7:18 PM
+  Number of letters in database: 3,928
+  Number of sequences in database:  5
+
+
+
+Matrix: BLOSUM62
+Gap Penalties: Existence: 11, Extension: 1
+Neighboring words threshold: 12
+Window for multiple hits: 40

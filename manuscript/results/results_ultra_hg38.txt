@@ -1,0 +1,4 @@
+----------------------------
+Annotation Coverage: 0.0466 (149653104 / 3209286105)
+ultra hg38: 451.57 s wall, 14437.25 s user, 2897852 KB rss
+file bytes 91234426 gz 53874884 zst19 46623754; records 3647133 tids 434110 qids 383; records bytes 71752225 tables bytes 19482181; all records reconstructed, identical columns 80.9%

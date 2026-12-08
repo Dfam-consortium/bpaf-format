@@ -1,0 +1,5 @@
+1aln g.1aln 290257778
+gz 175325259
+zst19 152490745
+PAFtoALN -T16 2.43 s; qlen from GDB (trailing N trimmed); lib synthesized from alignment rows; FASTGA 178afcb
+35286 records had .align remaining-length field inconsistent with fai

@@ -1,0 +1,3 @@
+hg38.lib.bpaf raw 225942625 gz 163123704 zst19 150745908
+hg38.all.bpaf raw 988300032 gz 875171496 zst19 814113413
+embed lib: +1570001 bytes; lib 1428 families 1797886 bp + 16098 simple repeats tiled 2691441 bp; genome 3209286105 bp 455 seqs; verify all 7372893 reconstruct, identity 76.58%; self-contained verify 29.5 s wall 974 MB rss; 2026-12-01

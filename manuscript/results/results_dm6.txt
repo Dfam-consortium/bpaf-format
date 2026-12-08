@@ -1,0 +1,20 @@
+records written: 162972  failed: 0
+convert 3.74 s
+version:    0
+extensions: 0x00
+records:    162972
+qids:       1862
+tids:       10440
+mats:       11
+records in bam 162972
+dm6.cram raw 2053160 gz 2015831 zst19 2007688
+dm6.bpaf raw 4445237 gz 2611903 zst19 2427204
+dm6.tsv raw 12060599 gz 3298145 zst19 2642637
+dm6.sam raw 15814815 gz 2854876 zst19 2243429
+dm6.u.bam raw 17031224 gz 3673945 zst19 2825493
+dm6.paf raw 19938371 gz 4104505 zst19 2991202
+dm6.caf raw 60997674 gz 16748959 zst19 10708117
+dm6.align raw 235223197 gz 42013084 zst19 27938770
+bam 3786157
+10440
+10053

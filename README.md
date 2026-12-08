@@ -1,11 +1,18 @@
 # bpaf-format
 
-A Rust reader and writer for **BPAF** — the Binary Pairwise Alignment Format, version 0.
+A Rust reader and writer for **BPAF** — the Binary Pairwise Alignment Format:
+version 0, and the draft of version 1.
 
-This repository is the home of the BPAF format. The specification,
-[`docs/bpaf-format-v0.md`](docs/bpaf-format-v0.md), is the canonical copy. Other
-projects should link to it rather than keep their own. Changes to the format,
-including new `extensions` bits, are made here first (spec §7.2).
+This repository is the home of the BPAF format. The specifications,
+[`docs/bpaf-format-v0.md`](docs/bpaf-format-v0.md) and the draft
+[`docs/bpaf-format-v1.md`](docs/bpaf-format-v1.md), are the canonical copies.
+Other projects should link to them rather than keep their own. Changes to the
+format, including new version 0 `extensions` bits, are made here first (v0
+spec §7.2).
+
+Most of this README describes version 0, which is the crate's top-level API.
+Version 1 is in the `bpaf_format::v1` module and has its own section,
+[Version 1 draft](#version-1-draft).
 
 The crate is one implementation of the spec. The others are the Python codec in
 RMSK-Proto (`telib/formats/bpaf.py`) and aurora's reader (spec §10). This crate is
@@ -24,8 +31,29 @@ aligned rows are reconstructed on demand from the original sequences.
 
 The optional `EXT_SEQUENCES` extension (header `extensions` bit `0x01`, spec §6.2)
 adds two tables holding the query and target sequences in a packed 2-bit/4-bit form,
-so the file is self-contained. This crate does not decode those tables yet; it skips
-them and reads the records normally.
+so the file is self-contained. The crate writes and reads them:
+
+```rust
+use bpaf_format::{Reader, Writer};
+
+// The header says whether the tables exist, so choose this when creating the writer.
+let mut w = Writer::with_sequences(Vec::new())?;
+w.write_records(&records)?;
+w.add_target_sequence("AluY", b"GGCCGGGCGCGGTGGCTCA")?;   // whole sequence, forward strand
+let bytes = w.finish()?;                                    // ids without a sequence: "not stored"
+
+let r = Reader::from_slice(&bytes)?;
+let targets = r.target_sequences()?;                        // a SequenceSource
+let queries = r.query_sequences()?;                         // .or(&fasta) for what the file lacks
+for rec in r.records() {
+    let (query_row, target_row) = rec?.reconstruct(&queries, &targets)?;
+}
+```
+
+A sequence may be embedded for some ids and not others, for example the repeat
+library and tandem units but not the genome. A span is fetched from an entry by
+binary search, without decoding the rest of the sequence. Lower-case letters are
+kept as soft-masking; a letter outside `ACGTBDHKMNRSVWXY` is rejected.
 
 ## Usage
 
@@ -108,7 +136,8 @@ you need* rule:
 
 | Situation | Behavior |
 |---|---|
-| `extensions` bits set (including `0x01`, sequence letters) | Tolerated; extension tables are skipped. Query with `Reader::has_unknown_extensions()`. |
+| `extensions` bit `0x01` (`EXT_SEQUENCES`) set | Sequence tables are located when the file is opened; entries are validated when `query_sequences()` / `target_sequences()` is called. A table whose count differs from its id table is `Error::BadSequenceTable`. |
+| Other `extensions` bits set | Tolerated; their data is skipped. Query with `Reader::has_unknown_extensions()`. |
 | `flags` bit 5 (`TARGET_CIRCULAR`) set | Decoded into `Record::target_circular`; `reconstruct` reads the target as a circle (spec §4.4) and needs `SequenceSource::sequence_len`. |
 | Reserved `flags` bits 6–7 set | `Error::ReservedFlagBits` — they must be 0 in v0. |
 | Unconsumed trailing bytes inside a record body | Tolerated; the length prefix governs. |
@@ -134,12 +163,98 @@ Within a `Pair`, the signed `indel` follows the spec:
 `Cigar::to_cigar_string(Reference::Query | Reference::Target)` renders either view;
 `Display` uses the query reference.
 
-## Example binary
+## Example binaries
 
 ```sh
 cargo run --example bpaf_info -- alignments.bpaf          # summary
 cargo run --example bpaf_info -- --dump alignments.bpaf   # TSV of every record
 ```
+
+`bpaf_view` prints the alignments as text: every field of each record and,
+when the sequences are available, the two aligned rows. Letters are taken from
+the file's own sequence tables first, then from the FASTA files given:
+
+```sh
+cargo run --release --example bpaf_view -- alignments.bpaf            # fields and CIGAR
+cargo run --release --example bpaf_view -- -q genome.fa -t library.fa alignments.bpaf
+cargo run --release --example bpaf_view -- --tsv -o out.tsv alignments.bpaf
+```
+
+```text
+#1 chr1:101-118 AluY:5000-5017 (+) score=2345.5 scoring=20p43g.matrix
+  cigar 8M2I4M2D4M
+
+  chr1  101 ACGTACGT--ACGTACGTAC 118
+                    --    --
+  AluY 5000 ACGTACGTTTACGT--GTAC 5017
+```
+
+The line between the rows marks transitions (`i`), transversions (`v`) and gaps
+(`-`). `-n` limits the number of records and `-w` sets the line width; the
+options are listed at the top of `examples/bpaf_view.rs`.
+
+`align2bpaf` converts a RepeatMasker `.align` file to BPAF. It can also write
+the same alignments as CAF, PAF and SAM, which is how the size comparison in
+the BPAF paper was made:
+
+```sh
+cargo run --release --example align2bpaf -- genome.fa.align out.bpaf \
+    --caf out.caf --paf out.paf --sam out.sam
+cat out.sam.header out.sam > full.sam
+samtools view -u -o out.u.bam full.sam            # uncompressed BAM
+samtools view -b -o out.bam full.sam              # BAM
+samtools sort -o out.sorted.bam out.bam
+samtools view -C --output-fmt-option no_ref=1 -o out.cram out.sorted.bam
+```
+
+An alignment whose header coordinates disagree with its aligned rows is
+reported and skipped. The options are described at the top of
+`examples/align2bpaf.rs`.
+
+## Version 1 draft
+
+`bpaf_format::v1` and the `bpaf` command implement the draft of the next
+format version, specified in [`docs/bpaf-format-v1.md`](docs/bpaf-format-v1.md).
+The layout may still change before release, and a file written by one
+revision of the draft may not be readable by the next; the spec lists the
+open points (§14). Version 0 and version 1 files are not readable as each
+other.
+
+* Records are grouped into blocks, each compressed with zstd or stored as it
+  is, each ending in a CRC-32. A block index lets a record be read by number,
+  and a region be looked up when the file is sorted by query or by target.
+* One table per side describes the sequences: name, alphabet, length, MD5,
+  whether the sequence is circular, and optionally the letters, whole or as
+  the stretches that alignments cover.
+* Sequences may be protein. A nucleotide-to-protein record keeps coordinates in
+  each sequence's own units and writes its gap list in nucleotide equivalents.
+* Records may carry named, typed tags.
+* The file records whether its alignments were checked against the original
+  sequences, and optionally the names of the sequence files.
+* Tandem repeats are stored against a circular repeat unit (spec appendix A).
+
+zstd comes from the `zstd` crate (the C library, built by cargo) and is a
+default feature; `--no-default-features` builds a crate that reads and writes
+only uncompressed blocks.
+
+```sh
+cargo build --release           # target/release/bpaf
+bpaf convert genome.fa.align out.bpaf                  # RepeatMasker .align
+bpaf convert --sort query genome.fa.align out.bpaf     # sorted: regions can be looked up
+bpaf convert -q query.fa -t db.fa blastx.txt out.bpaf  # BLAST+ text: blastn, blastp, blastx, tblastn
+bpaf convert --embed-rows both blastn.txt out.bpaf     # no FASTA: store the stretches the rows show
+bpaf convert --no-compress old-v0.bpaf out.bpaf        # a version 0 file
+bpaf view -q query.fa -t db.fa out.bpaf                # records with aligned rows
+bpaf view --record 1000 out.bpaf                       # one record, one block read
+bpaf view --region chr1:100000-200000 out.bpaf         # a region of a sorted file
+bpaf info out.bpaf
+bpaf verify -q query.fa -t db.fa out.bpaf              # lengths, MD5s and stored stretches against FASTA
+```
+
+With both FASTA files, `convert` records each sequence's length and MD5,
+rebuilds every alignment's rows from the sequences, compares them with the
+input, and records the outcome in the file. `--embed query|target|both` also
+stores the letters.
 
 ## Testing
 
@@ -153,7 +268,15 @@ cargo test
 byte-for-byte. `tests/reconstruct_from_fasta.rs` walks a BPAF file and the two FASTA
 files it references, rebuilding every alignment's rows from the sequences — covering
 1-based fully-closed slicing, reverse complementing for `orient_c` targets, and
-terminal indels. No dependencies, no `unsafe`.
+terminal indels. No `unsafe`; the only dependency is the optional `zstd` crate, used
+by version 1. `tests/sequence_extension.rs` covers
+`EXT_SEQUENCES`: files with one or both sequence tables, reconstruction from the
+embedded letters, and malformed tables; the §6.2.4 worked example is checked byte
+for byte in `src/seq.rs`.
+
+`tests/v1_format.rs` covers version 1, including the three worked examples of its
+spec (§15.1, §15.2, appendix A.5) byte for byte. `tests/bpaf_tool.rs` runs the
+`bpaf` command on RepeatMasker and BLAST+ fixtures.
 
 ### Fixtures
 

@@ -1,0 +1,14 @@
+ 17:30:03 up 58 days,  5:36, 83 users,  load average: 3.52, 17.04, 13.40
+bpafscan hg38.bpaf: 1.93 1.93 1.94 1.95 1.96 
+bpaf count_records: 0.16 0.16 0.16 0.16 0.17 
+zstd -dc bpaf.zst > tmp; bpafscan: 2.43 3.38 3.42 3.62 4.39 
+gzip -dc bpaf.gz > tmp; bpafscan: 5.54 5.54 5.66 5.66 5.67 
+pafscan hg38.paf: 2.29 2.29 2.29 2.30 2.30 
+gzip -dc paf.gz | pafscan: 6.39 6.40 6.40 6.40 6.41 
+zstd -dc paf.zst | pafscan: 2.44 2.45 2.48 2.48 2.49 
+samtools view -c -e (full decode) hg38.sam: 6.31 6.31 6.32 6.32 6.32 
+samtools view -c -e (full decode) hg38.u.bam: 4.35 4.37 4.38 4.38 4.38 
+samtools view -c -e (full decode) hg38.bam: 7.07 7.07 7.08 7.09 7.10 
+samtools view -c -e (full decode) hg38.cram: 9.66 9.67 9.68 9.68 9.71 
+python+pysam startup: 0.04 0.04 0.04 0.04 0.04 
+ 17:34:13 up 58 days,  5:40, 83 users,  load average: 1.16, 8.08, 10.53

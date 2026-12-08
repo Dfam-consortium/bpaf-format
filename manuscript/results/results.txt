@@ -1,0 +1,36 @@
+== convert
+write error: BPAF reconstruction mismatch: cigar spans query=293 target=293 but record spans query=292 target=293 on chr1:8275222-8275513 / AluY#SINE/Alu:1-293: 2511 5.80 0.00 0.00 chr1 8275222 8275513 (240680909) C AluY#SINE/Alu (18) 293 1 [c_b143s352i50] 11674
+write error: BPAF reconstruction mismatch: cigar spans query=302 target=301 but record spans query=301 target=301 on chr1:9119032-9119332 / AluSx1#SINE/Alu:1-301: 2205 10.26 0.00 0.33 chr1 9119032 9119332 (239837090) C AluSx1#SINE/Alu (11) 301 1 [c_b158s352i14] 13307
+write error: BPAF reconstruction mismatch: cigar spans query=245 target=246 but record spans query=244 target=246 on chr1:9740116-9740359 / AluSz#SINE/Alu:1-246: 1789 11.84 0.41 0.00 chr1 9740116 9740359 (239216063) C AluSz#SINE/Alu (66) 246 1 [c_b168s352i44] 14610
+write error: BPAF reconstruction mismatch: cigar spans query=302 target=301 but record spans query=301 target=301 on chr1:9956422-9956722 / AluSx#SINE/Alu:1-301: 2253 11.59 0.00 0.33 chr1 9956422 9956722 (238999700) C AluSx#SINE/Alu (11) 301 1 [c_b172s352i54] 15058
+write error: BPAF reconstruction mismatch: cigar spans query=260 target=260 but record spans query=259 target=260 on chr1:16423175-16423433 / AluSx#SINE/Alu:44-303: 1814 13.08 0.00 0.00 chr1 16423175 16423433 (232532989) AluSx#SINE/Alu 44 303 (9) [c_b284s352i16] 27844
+write error: BPAF reconstruction mismatch: cigar spans query=301 target=299 but record spans query=300 target=299 on chr1:17458258-17458557 / AluYg6#SINE/Alu:1-299: 1942 11.30 0.66 1.34 chr1 17458258 17458557 (231497865) C AluYg6#SINE/Alu (12) 299 1 [c_b302s352i7] 29824
+write error: BPAF reconstruction mismatch: cigar spans query=268 target=285 but record spans query=267 target=285 on chr1:20735094-20735360 / AluSx#SINE/Alu:2-286: 1740 13.81 6.34 0.00 chr1 20735094 20735360 (228221062) C AluSx#SINE/Alu (26) 286 2 c_b358s352i13 36871
+write error: BPAF reconstruction mismatch: cigar spans query=283 target=281 but record spans query=282 target=281 on chr1:21209030-21209311 / AluSx#SINE/Alu:1-281: 2192 10.71 0.35 1.07 chr1 21209030 21209311 (227747111) C AluSx#SINE/Alu (31) 281 1 c_b366s352i53 37806
+write error: BPAF reconstruction mismatch: cigar spans query=289 target=291 but record spans query=288 target=291 on chr1:23586946-23587233 / AluJb#SINE/Alu:1-291: 1874 16.26 0.69 0.00 chr1 23586946 23587233 (225369189) C AluJb#SINE/Alu (21) 291 1 [c_b407s352i31] 43279
+write error: BPAF reconstruction mismatch: cigar spans query=291 target=293 but record spans query=290 target=293 on chr1:24592909-24593198 / AluSx#SINE/Alu:11-303: 1943 12.07 1.03 0.34 chr1 24592909 24593198 (224363224) AluSx#SINE/Alu 11 303 (9) c_b425s352i3 45706
+records written: 7372893  failed: 540
+76.92 s wall, 25600 KB rss
+== count
+version:    0
+extensions: 0x00
+records:    7372893
+qids:       455
+tids:       17526
+mats:       41
+0.37 s wall
+== dump
+16.42 s wall
+== sizes (bytes)
+align       11806507656
+out         876101244
+bpaf        224372624
+tsv         618874337
+align.gz    2619464679
+out.gz      190026230
+bpaf.gz     162414692
+tsv.gz      198625294
+bpaf.zst19  150121585
+tsv.zst19   156925372
+align.zst19 1853494544
+== headers in align: 7373336
