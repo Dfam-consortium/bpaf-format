@@ -223,6 +223,11 @@ other.
 * Records are grouped into blocks, each compressed with zstd or stored as it
   is, each ending in a CRC-32. A block index lets a record be read by number,
   and a region be looked up when the file is sorted by query or by target.
+  `v1::Reader::open` reads the tail and then only the blocks and stored
+  letters a call needs; `from_path` reads the whole file into memory, which
+  is quicker when most of it will be read. A file that will be queried by
+  small regions is better written with small blocks, for example
+  `--block 256`: a lookup decompresses every block it touches.
 * One table per side describes the sequences: name, alphabet, length, MD5,
   whether the sequence is circular, and optionally the letters, whole or as
   the stretches that alignments cover.

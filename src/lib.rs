@@ -37,6 +37,7 @@ mod md5;
 mod reader;
 mod record;
 mod seq;
+mod source;
 pub mod translate;
 pub mod v1;
 mod varint;

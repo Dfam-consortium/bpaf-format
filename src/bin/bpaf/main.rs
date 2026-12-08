@@ -702,7 +702,9 @@ fn view(args: &[String]) -> AnyResult<bool> {
     let [path] = a.rest.as_slice() else {
         return Err("view needs one BPAF file".into());
     };
-    let reader = open_v1(path)?;
+    // A lookup reads the tail and a block or two; a full pass reads it all.
+    let lookup = a.get("--region").is_some() || a.get("--record").is_some();
+    let reader = open_v1(path, lookup)?;
     let (q_fasta, t_fasta) = (a.fasta("--query")?, a.fasta("--target")?);
     let nothing = Nothing;
     let q_embedded = reader.query_sequences()?;
@@ -866,8 +868,11 @@ fn view(args: &[String]) -> AnyResult<bool> {
     Ok(failed == 0)
 }
 
-fn open_v1(path: &str) -> AnyResult<v1::Reader> {
-    match v1::Reader::from_path(path) {
+/// Open a version 1 file: piece by piece from disk when `seek` is set,
+/// otherwise whole into memory.
+fn open_v1(path: &str, seek: bool) -> AnyResult<v1::Reader> {
+    let opened = if seek { v1::Reader::open(path) } else { v1::Reader::from_path(path) };
+    match opened {
         Err(Error::UnsupportedVersion { found: 0, .. }) => Err(format!(
             "{path} is BPAF version 0; run `bpaf convert {path} <out.bpaf>` first, \
              or use the bpaf_view example"
@@ -884,7 +889,7 @@ fn info(args: &[String]) -> AnyResult<bool> {
     let [path] = a.rest.as_slice() else {
         return Err("info needs one BPAF file".into());
     };
-    let r = open_v1(path)?;
+    let r = open_v1(path, false)?;
     let (file, tail, tail_raw, letters) = r.sizes();
     let (mut stored, mut raw, mut zstd) = (0u64, 0u64, 0usize);
     let mut delta_blocks = [0usize; 4];
@@ -989,7 +994,7 @@ fn verify(args: &[String]) -> AnyResult<bool> {
     let [path] = a.rest.as_slice() else {
         return Err("verify needs one BPAF file".into());
     };
-    let r = open_v1(path)?;
+    let r = open_v1(path, false)?;
     let (q_fasta, t_fasta) = (a.fasta("--query")?, a.fasta("--target")?);
     if q_fasta.is_none() && t_fasta.is_none() {
         return Err("verify needs --query or --target".into());
