@@ -183,7 +183,9 @@ pub mod meta_key {
 pub enum Compression {
     /// Blocks are stored as they are.
     None,
-    /// Blocks are compressed with zstd at this level (1 to 22).
+    /// Blocks are compressed with zstd at this level (1 to 22). The default
+    /// implementation treats levels above 12 as 12; the `zstd-c` feature
+    /// uses the C library, which has them all.
     Zstd(i32),
 }
 
@@ -1347,9 +1349,14 @@ impl<W: Write> Writer<W> {
     }
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(feature = "zstd-c")]
 fn compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
     zstd::bulk::compress(raw, level).map_err(|e| Error::BadBlock(format!("zstd: {e}")))
+}
+
+#[cfg(all(feature = "zstd", not(feature = "zstd-c")))]
+fn compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
+    Ok(zstd_pure::compress(raw, level))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -1357,9 +1364,14 @@ fn compress(_raw: &[u8], _level: i32) -> Result<Vec<u8>> {
     Err(Error::UnsupportedCodec { codec: CODEC_ZSTD })
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(feature = "zstd-c")]
 fn decompress(stored: &[u8], raw_len: usize) -> Result<Vec<u8>> {
     zstd::bulk::decompress(stored, raw_len).map_err(|e| Error::BadBlock(format!("zstd: {e}")))
+}
+
+#[cfg(all(feature = "zstd", not(feature = "zstd-c")))]
+fn decompress(stored: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+    zstd_pure::decompress(stored, raw_len).map_err(|e| Error::BadBlock(format!("zstd: {e}")))
 }
 
 #[cfg(not(feature = "zstd"))]

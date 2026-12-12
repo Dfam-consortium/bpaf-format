@@ -1,0 +1,26 @@
+[package]
+name = "zstd-pure"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Zstandard compression and decompression in Rust, with no C code"
+license = "CC0-1.0"
+
+[dependencies]
+
+[dev-dependencies]
+zstd = { version = "0.14.5", features = ["zstdmt"] }
+
+[profile.release]
+opt-level = 3
+debug = 1
+
+[profile.test]
+opt-level = 2
+
+[workspace]
+
+[features]
+# Internal switch used while the compressor is being written.
+compress = []
+prof = []

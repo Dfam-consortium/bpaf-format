@@ -4,3 +4,5 @@ claude-notes/
 CLAUDE.md
 __pycache__/
 manuscript/tools/target/
+zstd-pure/target/
+zstd-par/
