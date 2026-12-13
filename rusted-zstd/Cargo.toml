@@ -1,10 +1,15 @@
 [package]
-name = "zstd-pure"
+name = "rusted-zstd"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Zstandard compression and decompression in Rust, with no C code"
 license = "CC0-1.0"
+repository = "https://github.com/Dfam-consortium/bpaf-format"
+readme = "README.md"
+keywords = ["zstd", "zstandard", "compression", "decompression"]
+categories = ["compression"]
+exclude = ["target/"]
 
 [dependencies]
 

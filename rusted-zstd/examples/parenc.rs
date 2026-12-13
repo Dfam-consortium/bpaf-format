@@ -43,16 +43,16 @@ fn main() {
             let mut runs: Vec<Box<dyn FnMut(&[u8]) -> Vec<u8>>> = Vec::new();
             let mut cc = zstd::bulk::Compressor::new(level).unwrap();
             runs.push(Box::new(move |c| cc.compress(c).unwrap()));
-            let mut o = zstd_pure::Compressor::new(level);
+            let mut o = rusted_zstd::Compressor::new(level);
             runs.push(Box::new(move |c| o.compress(c)));
-            let mut o = zstd_pure::Compressor::new(level);
+            let mut o = rusted_zstd::Compressor::new(level);
             o.threads(2).pipeline(true);
             runs.push(Box::new(move |c| o.compress(c)));
             for &t in &threads {
                 let mut cm = zstd::bulk::Compressor::new(level).unwrap();
                 cm.multithread(t as u32).unwrap();
                 runs.push(Box::new(move |c| cm.compress(c).unwrap()));
-                let mut o = zstd_pure::Compressor::new(level);
+                let mut o = rusted_zstd::Compressor::new(level);
                 o.threads(t);
                 runs.push(Box::new(move |c| o.compress(c)));
             }

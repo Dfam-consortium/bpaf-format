@@ -5,8 +5,8 @@ mod common;
 fn round_trips_through_both_decoders() {
     for (name, data) in common::corpus().into_iter().enumerate() {
         for level in [1, 2, 3, 4, 5, 6, 7, 9, 12] {
-            let packed = zstd_pure::compress(&data, level);
-            let ours = zstd_pure::decompress(&packed, data.len())
+            let packed = rusted_zstd::compress(&data, level);
+            let ours = rusted_zstd::decompress(&packed, data.len())
                 .unwrap_or_else(|e| panic!("{name} level {level}: ours: {e}"));
             assert!(ours == data, "{name} level {level}: ours differs");
             let theirs = zstd::bulk::decompress(&packed, data.len().max(1))
@@ -19,9 +19,9 @@ fn round_trips_through_both_decoders() {
 /// One compressor used for many inputs gives what a new one would.
 #[test]
 fn a_reused_compressor_is_the_same() {
-    let mut c = zstd_pure::Compressor::new(3);
+    let mut c = rusted_zstd::Compressor::new(3);
     for (name, data) in common::corpus().into_iter().enumerate() {
-        assert!(c.compress(&data) == zstd_pure::compress(&data, 3), "{name}");
+        assert!(c.compress(&data) == rusted_zstd::compress(&data, 3), "{name}");
     }
 }
 
@@ -48,8 +48,8 @@ fn a_pipeline_writes_the_same_frame() {
     all.push(with_stored_blocks());
     for data in all {
         for level in [1, 3, 5, 7, 9] {
-            let one = zstd_pure::compress(&data, level);
-            let mut c = zstd_pure::Compressor::new(level);
+            let one = rusted_zstd::compress(&data, level);
+            let mut c = rusted_zstd::Compressor::new(level);
             c.threads(2).pipeline(true);
             for _ in 0..2 {
                 assert!(c.compress(&data) == one, "level {level}, {} bytes", data.len());
@@ -62,9 +62,9 @@ fn a_pipeline_writes_the_same_frame() {
 fn stored_blocks_in_the_middle_round_trip() {
     let data = with_stored_blocks();
     for level in [1, 2, 3, 4, 5, 6, 9, 12] {
-        let packed = zstd_pure::compress(&data, level);
+        let packed = rusted_zstd::compress(&data, level);
         assert!(packed.len() < data.len());
-        assert!(zstd_pure::decompress(&packed, data.len()).unwrap() == data, "ours, level {level}");
+        assert!(rusted_zstd::decompress(&packed, data.len()).unwrap() == data, "ours, level {level}");
         assert!(zstd::bulk::decompress(&packed, data.len()).unwrap() == data, "C, level {level}");
     }
 }
@@ -80,16 +80,16 @@ fn parts_round_trip_and_repeat() {
             continue;
         }
         for level in [1, 3, 5, 9] {
-            let one = zstd_pure::compress(&data, level).len();
+            let one = rusted_zstd::compress(&data, level).len();
             for threads in [2, 3, 8] {
-                let mut c = zstd_pure::Compressor::new(level);
+                let mut c = rusted_zstd::Compressor::new(level);
                 c.threads(threads);
                 let packed = c.compress(&data);
                 assert!(c.compress(&data) == packed, "{name} level {level} x{threads}: differs when repeated");
-                let mut fresh = zstd_pure::Compressor::new(level);
+                let mut fresh = rusted_zstd::Compressor::new(level);
                 fresh.threads(threads);
                 assert!(fresh.compress(&data) == packed, "{name} level {level} x{threads}: differs when new");
-                assert!(zstd_pure::decompress(&packed, data.len()).unwrap() == data, "{name} level {level} x{threads}: ours");
+                assert!(rusted_zstd::decompress(&packed, data.len()).unwrap() == data, "{name} level {level} x{threads}: ours");
                 assert!(zstd::bulk::decompress(&packed, data.len()).unwrap() == data, "{name} level {level} x{threads}: C");
                 assert!(packed.len() <= one + one / 20 + 1000, "{name} level {level} x{threads}: {} against {one}", packed.len());
             }

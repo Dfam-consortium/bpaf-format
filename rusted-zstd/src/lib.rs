@@ -5,8 +5,8 @@
 //!
 //! ```
 //! let data = b"an example, an example, an example".repeat(10);
-//! let packed = zstd_pure::compress(&data, 3);
-//! let back = zstd_pure::decompress(&packed, data.len()).unwrap();
+//! let packed = rusted_zstd::compress(&data, 3);
+//! let back = rusted_zstd::decompress(&packed, data.len()).unwrap();
 //! assert_eq!(back, data);
 //! ```
 
