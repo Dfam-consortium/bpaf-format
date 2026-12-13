@@ -1356,7 +1356,7 @@ fn compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
 
 #[cfg(all(feature = "zstd", not(feature = "zstd-c")))]
 fn compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
-    Ok(zstd_pure::compress(raw, level))
+    Ok(rusted_zstd::compress(raw, level))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -1371,7 +1371,7 @@ fn decompress(stored: &[u8], raw_len: usize) -> Result<Vec<u8>> {
 
 #[cfg(all(feature = "zstd", not(feature = "zstd-c")))]
 fn decompress(stored: &[u8], raw_len: usize) -> Result<Vec<u8>> {
-    zstd_pure::decompress(stored, raw_len).map_err(|e| Error::BadBlock(format!("zstd: {e}")))
+    rusted_zstd::decompress(stored, raw_len).map_err(|e| Error::BadBlock(format!("zstd: {e}")))
 }
 
 #[cfg(not(feature = "zstd"))]

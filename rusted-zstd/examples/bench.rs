@@ -51,7 +51,7 @@ fn main() {
             });
             #[cfg(feature = "compress")]
             let (to, o_packed) = {
-                let mut oc = zstd_pure::Compressor::new(level);
+                let mut oc = rusted_zstd::Compressor::new(level);
                 best(reps, || data.chunks(chunk).map(|c| oc.compress(c)).collect::<Vec<_>>())
             };
             #[cfg(not(feature = "compress"))]
@@ -61,7 +61,7 @@ fn main() {
 
             let mut out = vec![0u8; chunk];
             let mut cd = zstd::bulk::Decompressor::new().unwrap();
-            let mut od = zstd_pure::Decompressor::new();
+            let mut od = rusted_zstd::Decompressor::new();
             // Both decoders read the C library's frames.
             // Alternate the two so that a busy machine slows both alike.
             let (mut tdc, mut tdo, mut n) = (f64::MAX, f64::MAX, 0);

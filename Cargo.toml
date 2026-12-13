@@ -8,9 +8,10 @@ license = "CC0-1.0"
 repository = "https://github.com/Dfam-consortium/bpaf-format"
 keywords = ["bioinformatics", "alignment", "binary-format", "cigar"]
 categories = ["science", "encoding"]
+exclude = ["manuscript/", "HANDOFF.md"]
 
 [dependencies]
-zstd-pure = { path = "zstd-pure", optional = true }
+rusted-zstd = { version = "0.1.0", path = "rusted-zstd", optional = true }
 zstd = { version = "0.14.5", optional = true }
 
 [profile.release]
@@ -18,7 +19,7 @@ opt-level = 3
 
 [features]
 default = ["zstd"]
-# Block compression, by the Rust implementation in zstd-pure/.
-zstd = ["dep:zstd-pure"]
+# Block compression, by the Rust implementation in rusted-zstd/.
+zstd = ["dep:rusted-zstd"]
 # Block compression by the C library instead.
 zstd-c = ["zstd", "dep:zstd"]

@@ -12,7 +12,7 @@ fn c_compress(data: &[u8], level: i32, checksum: bool) -> Vec<u8> {
 #[test]
 fn threads_give_the_same_content() {
     for threads in [2, 3, 8] {
-        let mut d = zstd_pure::Decompressor::new();
+        let mut d = rusted_zstd::Decompressor::new();
         d.threads(threads);
         for data in corpus() {
             if data.len() < 500_000 {
@@ -31,7 +31,7 @@ fn threads_give_the_same_content() {
                 assert!(d.decompress_into(&packed, &mut short).is_err());
             }
             for level in [1, 3, 5, 9] {
-                let packed = zstd_pure::compress(&data, level);
+                let packed = rusted_zstd::compress(&data, level);
                 assert!(d.decompress(&packed, data.len()).unwrap() == data, "our frame, level {level}");
             }
         }
@@ -48,7 +48,7 @@ fn streamed_and_concatenated_frames() {
     packed.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3]);
     packed.extend_from_slice(&c_compress(&data, 3, true));
     packed.extend_from_slice(&c_compress(b"tail", 3, true));
-    let mut d = zstd_pure::Decompressor::new();
+    let mut d = rusted_zstd::Decompressor::new();
     d.threads(4);
     let back = d.decompress(&packed, 2 * data.len() + 4).unwrap();
     assert!(back[..data.len()] == data[..]);
@@ -59,8 +59,8 @@ fn streamed_and_concatenated_frames() {
 #[test]
 fn damaged_input_fails_as_it_does_on_one_thread() {
     let mut rng = Rng(11);
-    let mut one = zstd_pure::Decompressor::new();
-    let mut many = zstd_pure::Decompressor::new();
+    let mut one = rusted_zstd::Decompressor::new();
+    let mut many = rusted_zstd::Decompressor::new();
     many.threads(4);
     let mut errors = 0;
     for (i, kind) in [6usize, 2, 5, 3].into_iter().enumerate() {

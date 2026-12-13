@@ -6,7 +6,7 @@ fn main() {
     data.truncate(32 << 20);
     let packed = zstd::bulk::compress(&data, level).unwrap();
     let mut out = vec![0u8; data.len()];
-    let mut d = zstd_pure::Decompressor::new();
+    let mut d = rusted_zstd::Decompressor::new();
     d.threads(threads);
     let reps = 20;
     let t = std::time::Instant::now();
@@ -19,8 +19,8 @@ fn main() {
     {
         use std::sync::atomic::Ordering::Relaxed;
         let n = data.len() as f64 * reps as f64;
-        let v: Vec<f64> = zstd_pure::PAR_PROF.iter().map(|a| a.load(Relaxed) as f64).collect();
-        let s: Vec<f64> = zstd_pure::PROF.iter().map(|a| a.load(Relaxed) as f64).collect();
+        let v: Vec<f64> = rusted_zstd::PAR_PROF.iter().map(|a| a.load(Relaxed) as f64).collect();
+        let s: Vec<f64> = rusted_zstd::PROF.iter().map(|a| a.load(Relaxed) as f64).collect();
         println!(
             "{} L{} t{}: {:.0} MB/s  total {:.2} ticks/byte | wait {:.2} ahead {:.2} copy {:.2} | {:.1} bytes/seq, ahead {:.1} copy {:.1} ticks/seq",
             file.rsplit('/').next().unwrap(), level, threads, data.len() as f64 / 1e6 / dt,

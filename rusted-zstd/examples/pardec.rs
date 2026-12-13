@@ -40,7 +40,7 @@ fn main() {
                 cd.decompress_to_buffer(&packed, &mut out[..]).unwrap();
                 best[0] = best[0].min(t.elapsed().as_secs_f64());
                 for (k, &n) in [1].iter().chain(&threads).enumerate() {
-                    let mut od = zstd_pure::Decompressor::new();
+                    let mut od = rusted_zstd::Decompressor::new();
                     od.threads(n);
                     let t = Instant::now();
                     let got = od.decompress_into(&packed, &mut out).unwrap();

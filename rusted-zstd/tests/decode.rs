@@ -11,7 +11,7 @@ fn c_compress(data: &[u8], level: i32, checksum: bool) -> Vec<u8> {
 
 #[test]
 fn reads_what_the_c_library_writes() {
-    let mut d = zstd_pure::Decompressor::new();
+    let mut d = rusted_zstd::Decompressor::new();
     for data in corpus() {
         for level in [-5, 1, 3, 6, 9, 15, 19] {
             if data.len() > 1_000_000 && level > 9 {
@@ -42,11 +42,11 @@ fn reads_streamed_and_concatenated_frames() {
     let mut e = zstd::stream::Encoder::new(Vec::new(), 5).unwrap();
     e.write_all(&data).unwrap();
     let mut packed = e.finish().unwrap();
-    assert_eq!(zstd_pure::decompress(&packed, data.len()).unwrap(), data);
+    assert_eq!(rusted_zstd::decompress(&packed, data.len()).unwrap(), data);
     // A skippable frame and a second frame after it.
     packed.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3]);
     packed.extend_from_slice(&c_compress(b"tail", 3, true));
-    let back = zstd_pure::decompress(&packed, data.len() + 4).unwrap();
+    let back = rusted_zstd::decompress(&packed, data.len() + 4).unwrap();
     assert_eq!(&back[..data.len()], &data[..]);
     assert_eq!(&back[data.len()..], b"tail");
 }
@@ -54,7 +54,7 @@ fn reads_streamed_and_concatenated_frames() {
 #[test]
 fn damaged_input_is_an_error_not_a_crash() {
     let mut rng = Rng(7);
-    let mut d = zstd_pure::Decompressor::new();
+    let mut d = rusted_zstd::Decompressor::new();
     let mut bad_checksum = 0;
     for (i, data) in corpus().into_iter().enumerate() {
         if data.len() < 10 || data.len() > 200_000 {
@@ -83,7 +83,7 @@ fn damaged_input_is_an_error_not_a_crash() {
             }
             match d.decompress_into(&p, &mut out) {
                 Ok(n) => assert!(p == packed || out[..n] != data[..] || n == data.len()),
-                Err(zstd_pure::Error::ChecksumMismatch) => bad_checksum += 1,
+                Err(rusted_zstd::Error::ChecksumMismatch) => bad_checksum += 1,
                 Err(_) => {}
             }
         }
