@@ -1,6 +1,6 @@
 [package]
 name = "bpaf-format"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Reader and writer for BPAF (Binary Pairwise Alignment Format), versions 0 and 1 (draft)"

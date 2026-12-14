@@ -14,8 +14,8 @@ impl Fasta {
                 if !name.is_empty() { m.insert(name.clone(), std::mem::take(&mut seq)); }
                 name = String::from_utf8_lossy(&line[1..]).split_whitespace().next().unwrap_or("").to_string();
                 order.push(name.clone());
-            } else {
-                seq.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+            } else if line.first() != Some(&b';') {
+                seq.extend(line.iter().copied().filter(|b| !b.is_ascii_whitespace()));
             }
         }
         if !name.is_empty() { m.insert(name, seq); }
