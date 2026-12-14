@@ -49,8 +49,8 @@ impl Fasta {
                 }
                 let header = String::from_utf8_lossy(header);
                 name = Some(header.split_whitespace().next().unwrap_or("").to_string());
-            } else if name.is_some() {
-                seq.extend_from_slice(line);
+            } else if name.is_some() && line.first() != Some(&b';') {
+                seq.extend(line.iter().copied().filter(|b| !b.is_ascii_whitespace()));
             }
         }
         if let Some(n) = name {

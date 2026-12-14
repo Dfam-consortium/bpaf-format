@@ -143,6 +143,41 @@ fn verify_notices_a_changed_sequence() {
     assert!(!ok && text.contains("MD5 differs"), "{text}");
 }
 
+/// Comment lines and white space in a FASTA file are not sequence: a file
+/// with them gives the same length and MD5 as the same file without.
+#[test]
+fn fasta_comments_and_white_space_are_not_sequence() {
+    let (query, target) = (fixture("dna_query.fa"), fixture("proteins.fa"));
+    let clean = std::fs::read_to_string(&query).unwrap();
+    let mut messy = String::from("; a comment before the first header\n");
+    for (i, line) in clean.lines().enumerate() {
+        if line.starts_with('>') {
+            messy += &format!("{line}\n;a comment, with ACGT in it\n");
+        } else {
+            let (a, b) = line.split_at(line.len() / 2);
+            match i % 3 {
+                0 => messy += &format!("{a}\t{b}\n"),
+                1 => messy += &format!("{a} {b} \r\n"),
+                _ => messy += &format!("{line}\n\n"),
+            }
+        }
+    }
+    assert_ne!(messy, clean);
+    let messy_fa = out_path("messy.fa");
+    let messy_fa = messy_fa.to_str().unwrap();
+    std::fs::write(messy_fa, messy).unwrap();
+
+    // Written from the clean file, checked against the messy one, and the reverse.
+    for (from, against, name) in [(&query[..], messy_fa, "c.bpaf"), (messy_fa, &query[..], "m.bpaf")] {
+        let out = out_path(name);
+        let out = out.to_str().unwrap();
+        let (ok, text, err) = bpaf(&["convert", "-q", from, "-t", &target, &fixture("blastx.txt"), out]);
+        assert!(ok, "{text}{err}");
+        let (ok, text, err) = bpaf(&["verify", "-q", against, "-t", &target, out]);
+        assert!(ok, "{text}{err}");
+    }
+}
+
 /// Without FASTA files, the stretches shown in the rows are stored, and the
 /// file alone prints the same rows as one built from the whole sequences.
 #[test]
